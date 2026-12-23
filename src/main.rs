@@ -2,13 +2,19 @@
 
 mod api;
 mod auth;
+mod covers;
 mod engine;
+mod instance;
 mod soloist;
 
 use api::{Api, ApiError, Start, Track};
+use covers::{Cache, Cover, Loader};
 use engine::{Engine, Notice, DEVICE_NAME};
-use slint::{ComponentHandle, Image, Model, Rgb8Pixel, SharedPixelBuffer, SharedString, VecModel, Weak};
+use slint::winit_030::WinitWindowAccessor;
+use slint::{CloseRequestResponse, Color, ComponentHandle, Image, Model, ModelRc, SharedString, VecModel, Weak};
 use soloist::{now_ms, Command, Repeat, State};
+use std::cell::{Cell, RefCell};
+use std::ops::Range;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
@@ -20,22 +26,40 @@ slint::include_modules!();
 
 /// Covers are drawn at 60 px; this leaves room for high-DPI screens.
 const COVER_SIZE: u32 = 120;
-const COVER_TIMEOUT: Duration = Duration::from_secs(5);
+/// Drawn sizes of the covers in and above lists, before screen scaling.
+const ROW_COVER: f32 = 40.0;
+const LIST_COVER: f32 = 104.0;
+/// Rows above and below the visible ones that get their covers early.
+const SPARE_ROWS: usize = 6;
 /// How many songs are handed over when there is no playlist to play from.
 const MAX_LOOSE_SONGS: usize = 100;
 const ACTIVATE_LIMIT: Duration = Duration::from_secs(4);
 
 fn main() -> Result<(), slint::PlatformError> {
+    // Not in AppData: programs started by packaged apps see a private copy of it.
+    let root = std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_default().join(".pebble");
+    let Some(instance) = instance::claim(&root) else { return Ok(()) };
+
     let window = MainWindow::new()?;
+    let tray = Tray::new()?;
     window.set_playlists(Rc::new(VecModel::<PlaylistEntry>::default()).into());
     window.set_songs(Rc::new(VecModel::<Song>::default()).into());
     show(&window, &State::default());
 
-    // Not in AppData: programs started by packaged apps see a private copy of it.
-    let root = std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_default().join(".pebble");
     let (commands, queue) = channel();
     let app = App {
         window: window.as_weak(),
+        tray: tray.as_weak(),
+        covers: Loader::new({
+            let window = window.as_weak();
+            move |cover, pixels| {
+                let _ = window.upgrade_in_event_loop(move |w| {
+                    GALLERY.with_borrow_mut(|g| g.cache.insert(cover, pixels.map(Image::from_rgb8)));
+                    w.invoke_view_changed();
+                });
+            }
+        }),
+        last_list: Arc::default(),
         api: Arc::new(Api::new(root.clone())),
         engine: Arc::new(Engine::new(&root)),
         state: Arc::default(),
@@ -48,6 +72,9 @@ fn main() -> Result<(), slint::PlatformError> {
     app.connect_setup(&window);
     app.connect_library(&window);
     app.connect_player(&window);
+    app.connect_tray(&window, &tray);
+    let shown_again = app.clone();
+    instance.on_second_start(move || shown_again.ui(reveal));
 
     window.set_client_id(app.api.client_id().into());
     window.set_page(app.current_page());
@@ -56,14 +83,34 @@ fn main() -> Result<(), slint::PlatformError> {
     }
     if app.api.has_sign_in() {
         app.load_playlists();
-        app.open_list(None, "Liked songs".into(), SharedString::new());
+        app.open_list(Source::default());
     }
-    window.run()
+    window.show()?;
+    if tray.show().is_err() {
+        // Nothing would be left on screen, so closing the window ends Pebble.
+        window.window().on_close_requested(|| {
+            let _ = slint::quit_event_loop();
+            CloseRequestResponse::HideWindow
+        });
+    }
+    slint::run_event_loop()
+}
+
+/// What a list shows: a playlist, or the liked songs when there is no `id`.
+#[derive(Clone, Default)]
+struct Source {
+    id: Option<String>,
+    title: SharedString,
+    uri: SharedString,
 }
 
 #[derive(Clone)]
 struct App {
     window: Weak<MainWindow>,
+    tray: Weak<Tray>,
+    covers: Loader,
+    /// The list to go back to when a search ends.
+    last_list: Arc<Mutex<Source>>,
     api: Arc<Api>,
     engine: Arc<Engine>,
     state: Arc<Mutex<State>>,
@@ -93,7 +140,10 @@ impl App {
 
     fn report(&self, error: ApiError) {
         if matches!(error, ApiError::SignedOut) {
-            self.ui(|w| w.set_page(Page::SignIn));
+            self.ui(|w| {
+                w.set_page(Page::SignIn);
+                reveal(w);
+            });
         }
         self.message(error.to_string());
     }
@@ -165,7 +215,7 @@ impl App {
             });
             if signed_in {
                 app.load_playlists();
-                app.open_list(None, "Liked songs".into(), SharedString::new());
+                app.open_list(Source::default());
             }
         });
     }
@@ -201,13 +251,14 @@ impl App {
                 Notice::KeyRefused => app.ui(|w| {
                     w.set_page(Page::Key);
                     w.set_message("Spotify refused this Soloist key. Click \"Get a key\", make a new one and paste it here.".into());
+                    reveal(w);
                 }),
             });
             app.message(problem);
         });
 
         let (covers, cover_queue) = channel();
-        self.background(move |app| load_covers(cover_queue, &app));
+        self.background(move |app| load_current_cover(cover_queue, &app));
 
         let app = self.clone();
         soloist::start(self.engine.data_dir(), queue, move |new| {
@@ -220,30 +271,48 @@ impl App {
                 let page = app.current_page();
                 app.ui(move |w| w.set_page(page));
             }
-            app.ui(move |w| show(&w, &new));
+            let tray = app.tray.clone();
+            app.ui(move |w| {
+                show(&w, &new);
+                if let Some(tray) = tray.upgrade() {
+                    show_in_tray(&tray, &new);
+                }
+            });
         });
     }
 
     fn connect_library(&self, window: &MainWindow) {
         let app = self.clone();
-        window.on_open_liked(move || app.open_list(None, "Liked songs".into(), SharedString::new()));
+        window.on_open_liked(move || app.open_list(Source::default()));
 
         let app = self.clone();
         window.on_open_playlist(move |index| {
             let Some(window) = app.window.upgrade() else { return };
             if let Some(entry) = window.get_playlists().row_data(index as usize) {
-                app.open_list(Some(entry.id.into()), entry.name, entry.uri);
+                app.open_list(Source { id: Some(entry.id.into()), title: entry.name, uri: entry.uri });
             }
         });
 
         let app = self.clone();
-        window.on_search(move |text| {
-            let ticket = app.begin_list(format!("Results for \"{text}\"").into(), SharedString::new());
+        window.on_search(move |text, thorough| {
+            let ticket = app.begin_list(ListKind::Search, format!("Results for \"{text}\"").into(), SharedString::new());
             app.background(move |app| {
-                let result = app.api.search(&text, |tracks| app.add_songs(ticket, tracks));
+                let result = app.api.search(&text, thorough, |tracks| app.add_songs(ticket, tracks));
                 app.end_list(ticket, result);
             });
         });
+
+        let app = self.clone();
+        window.on_leave_search(move || {
+            if app.window.unwrap().get_list_kind() == ListKind::Search {
+                let last = app.last_list.lock().unwrap().clone();
+                app.open_list(last);
+            }
+        });
+
+        let loader = self.covers.clone();
+        let weak = self.window.clone();
+        window.on_view_changed(move || show_covers(&weak.unwrap(), &loader));
 
         let app = self.clone();
         window.on_play_song(move |index| {
@@ -256,7 +325,24 @@ impl App {
                 Start::Tracks(uris.collect())
             } else {
                 Start::Context { uri: context.into(), position: song.position as usize }
-            });
+            }, false);
+        });
+
+        let app = self.clone();
+        window.on_play_all(move |shuffle| {
+            let Some(window) = app.window.upgrade() else { return };
+            let mut songs: Vec<Song> = window.get_songs().iter().collect();
+            if shuffle {
+                mix(&mut songs);
+            }
+            let Some(first) = songs.first() else { return };
+            let context = window.get_list_uri();
+            if context.is_empty() {
+                // Already mixed, so Spotify's own shuffle is not needed.
+                app.play(Start::Tracks(songs.iter().take(MAX_LOOSE_SONGS).map(|s| s.uri.to_string()).collect()), false);
+            } else {
+                app.play(Start::Context { uri: context.into(), position: first.position as usize }, shuffle);
+            }
         });
     }
 
@@ -265,36 +351,58 @@ impl App {
             Ok(playlists) => app.ui(move |w| {
                 let entries: Vec<_> = playlists
                     .into_iter()
-                    .map(|p| PlaylistEntry { name: p.name.into(), id: p.id.into(), uri: p.uri.into() })
+                    .map(|p| PlaylistEntry {
+                        name: p.name.into(),
+                        id: p.id.into(),
+                        uri: p.uri.into(),
+                        cover_url: p.cover_url.into(),
+                        large_cover_url: p.large_cover_url.into(),
+                        ..Default::default()
+                    })
                     .collect();
                 if let Some(model) = w.get_playlists().as_any().downcast_ref::<VecModel<PlaylistEntry>>() {
                     model.set_vec(entries);
                 }
+                GALLERY.with_borrow_mut(|g| g.playlists = 0..0);
+                w.invoke_view_changed();
             }),
             Err(e) => app.report(e),
         });
     }
 
-    fn open_list(&self, playlist: Option<String>, title: SharedString, uri: SharedString) {
-        let ticket = self.begin_list(title, uri);
+    fn open_list(&self, source: Source) {
+        *self.last_list.lock().unwrap() = source.clone();
+        let (kind, title) = match source.id {
+            Some(_) => (ListKind::Playlist, source.title),
+            None => (ListKind::Liked, "Liked songs".into()),
+        };
+        let ticket = self.begin_list(kind, title, source.uri);
         self.background(move |app| {
-            let result = app.api.tracks(playlist.as_deref(), |tracks| app.add_songs(ticket, tracks));
+            let result = app.api.tracks(source.id.as_deref(), |tracks| app.add_songs(ticket, tracks));
             app.end_list(ticket, result);
         });
     }
 
-    fn begin_list(&self, title: SharedString, uri: SharedString) -> u64 {
+    fn begin_list(&self, kind: ListKind, title: SharedString, uri: SharedString) -> u64 {
         let ticket = self.latest_list.fetch_add(1, SeqCst) + 1;
         self.ui(move |w| {
-            if let Some(model) = w.get_songs().as_any().downcast_ref::<VecModel<Song>>() {
-                model.set_vec(Vec::new());
+            // Search results stay until the new ones arrive, so typing does not flicker.
+            if kind != ListKind::Search {
+                replace_songs(&w, Vec::new());
             }
+            GALLERY.with_borrow_mut(|g| {
+                g.cache.forget_failures();
+                g.outdated = true;
+            });
+            w.set_list_kind(kind);
+            w.set_has_list_cover(false);
             w.set_list_title(title);
             w.set_list_uri(uri);
             w.set_loading(true);
             if w.get_page() == Page::Player {
                 w.set_message(SharedString::new());
             }
+            w.invoke_view_changed();
         });
         ticket
     }
@@ -309,15 +417,21 @@ impl App {
             if latest.load(SeqCst) != ticket {
                 return;
             }
-            if let Some(model) = w.get_songs().as_any().downcast_ref::<VecModel<Song>>() {
-                model.extend(tracks.into_iter().map(|t| Song {
-                    title: t.title.into(),
-                    artist: t.artist.into(),
-                    length: clock(t.duration_ms).into(),
-                    uri: t.uri.into(),
-                    position: t.position as i32,
-                }));
+            let songs = tracks.into_iter().map(|t| Song {
+                title: t.title.into(),
+                artist: t.artist.into(),
+                length: clock(t.duration_ms).into(),
+                uri: t.uri.into(),
+                position: t.position as i32,
+                cover_url: t.cover_url.into(),
+                ..Default::default()
+            });
+            if GALLERY.with_borrow_mut(|g| std::mem::take(&mut g.outdated)) {
+                replace_songs(&w, songs.collect());
+            } else if let Some(model) = w.get_songs().as_any().downcast_ref::<VecModel<Song>>() {
+                model.extend(songs);
             }
+            w.invoke_view_changed();
         });
         true
     }
@@ -326,16 +440,26 @@ impl App {
         if self.latest_list.load(SeqCst) != ticket {
             return;
         }
-        self.ui(|w| w.set_loading(false));
+        let latest = self.latest_list.clone();
+        self.ui(move |w| {
+            if latest.load(SeqCst) != ticket {
+                return;
+            }
+            w.set_loading(false);
+            // The request failed before any song came: drop the previous list.
+            if GALLERY.with_borrow_mut(|g| std::mem::take(&mut g.outdated)) {
+                replace_songs(&w, Vec::new());
+            }
+        });
         if let Err(e) = result {
             self.report(e);
         }
     }
 
-    fn play(&self, start: Start) {
+    fn play(&self, start: Start, shuffle: bool) {
         let ticket = self.latest_play.fetch_add(1, SeqCst) + 1;
         self.background(move |app| {
-            if let Err(e) = app.play_now(ticket, &start) {
+            if let Err(e) = app.play_now(ticket, &start, shuffle) {
                 app.report(e);
             } else {
                 app.message(String::new());
@@ -343,7 +467,7 @@ impl App {
         });
     }
 
-    fn play_now(&self, ticket: u64, start: &Start) -> Result<(), ApiError> {
+    fn play_now(&self, ticket: u64, start: &Start, shuffle: bool) -> Result<(), ApiError> {
         // Spotify only accepts songs for a device that has been woken up.
         if !self.state.lock().unwrap().active {
             let _ = self.commands.send(Command::Activate);
@@ -358,6 +482,9 @@ impl App {
             .ok_or_else(|| ApiError::Other("Spotify does not see Pebble yet. Try again in a moment.".into()))?;
         if self.latest_play.load(SeqCst) != ticket {
             return Ok(());
+        }
+        if shuffle {
+            let _ = self.commands.send(Command::Shuffle(true));
         }
         self.api.play(&device, start)
     }
@@ -399,9 +526,195 @@ impl App {
             app.window.unwrap().set_volume(fraction);
         });
 
+        let weak = self.window.clone();
+        let before_mute = Cell::new(0.5);
+        window.on_toggle_mute(move || {
+            let window = weak.unwrap();
+            let volume = window.get_volume();
+            if volume > 0.0 {
+                before_mute.set(volume);
+            }
+            window.invoke_change_volume(if volume > 0.0 { 0.0 } else { before_mute.get() });
+        });
+
         let app = self.clone();
         window.on_tick(move || show_position(&app.window.unwrap(), &app.state.lock().unwrap()));
     }
+
+    fn connect_tray(&self, window: &MainWindow, tray: &Tray) {
+        let weak = self.window.clone();
+        tray.on_open(move || reveal(weak.unwrap()));
+        let weak = self.window.clone();
+        tray.on_toggle_play(move || weak.unwrap().invoke_toggle_play());
+        let weak = self.window.clone();
+        tray.on_next(move || weak.unwrap().invoke_next());
+        tray.on_quit(|| {
+            let _ = slint::quit_event_loop();
+        });
+
+        let weak = self.window.clone();
+        window.window().on_close_requested(move || {
+            let window = weak.unwrap();
+            if window.get_page() == Page::Player {
+                window.set_shown(false);
+                window.invoke_view_changed();
+            } else {
+                let _ = slint::quit_event_loop();
+            }
+            CloseRequestResponse::HideWindow
+        });
+    }
+}
+
+/// Brings the window back, on top of other programs.
+fn reveal(window: MainWindow) {
+    window.set_shown(true);
+    let _ = window.show();
+    window.window().set_minimized(false);
+    window.invoke_tick();
+    window.invoke_view_changed();
+    // The system window may only exist after this event has been handled.
+    slint::Timer::single_shot(Duration::from_millis(50), move || {
+        window.window().with_winit_window(|w| w.focus_window());
+    });
+}
+
+/// Covers and which rows hold them. Lives on the window's thread.
+#[derive(Default)]
+struct Gallery {
+    cache: Cache,
+    songs: Range<usize>,
+    playlists: Range<usize>,
+    /// The songs on screen belong to the previous list.
+    outdated: bool,
+}
+
+thread_local! {
+    static GALLERY: RefCell<Gallery> = RefCell::default();
+}
+
+trait HasCover: Clone + 'static {
+    fn url(&self) -> &str;
+    fn has_cover(&self) -> bool;
+    fn set(&mut self, cover: Option<Image>);
+}
+
+macro_rules! has_cover {
+    ($($row:ty),*) => {$(
+        impl HasCover for $row {
+            fn url(&self) -> &str {
+                &self.cover_url
+            }
+            fn has_cover(&self) -> bool {
+                self.has_cover
+            }
+            fn set(&mut self, cover: Option<Image>) {
+                self.has_cover = cover.is_some();
+                self.cover = cover.unwrap_or_default();
+            }
+        }
+    )*};
+}
+has_cover!(Song, PlaylistEntry);
+
+fn replace_songs(window: &MainWindow, songs: Vec<Song>) {
+    if let Some(model) = window.get_songs().as_any().downcast_ref::<VecModel<Song>>() {
+        model.set_vec(songs);
+    }
+    GALLERY.with_borrow_mut(|g| g.songs = 0..0);
+    window.set_list_number(window.get_list_number().wrapping_add(1));
+}
+
+/// Gives the rows on screen their covers, takes them from all others and asks
+/// for the missing ones. A hidden window keeps none.
+fn show_covers(window: &MainWindow, loader: &Loader) {
+    GALLERY.with_borrow_mut(|gallery| {
+        let Gallery { cache, songs, playlists, .. } = gallery;
+        if !window.get_shown() {
+            fill_rows(&window.get_songs(), 0..0, songs, 0, cache);
+            fill_rows(&window.get_playlists(), 0..0, playlists, 0, cache);
+            window.set_has_list_cover(false);
+            window.set_list_cover(Image::default());
+            cache.clear();
+            return loader.want(Vec::new());
+        }
+        let scale = window.window().scale_factor();
+        let size = (ROW_COVER * scale).round() as u32;
+        let mut wanted = Vec::new();
+
+        let entries = window.get_playlists();
+        let uri = window.get_list_uri();
+        let open = entries.iter().find(|p| !uri.is_empty() && p.uri == uri && !p.large_cover_url.is_empty());
+        if let Some(open) = open {
+            let cover = Cover { url: open.large_cover_url.into(), size: (LIST_COVER * scale).round() as u32 };
+            match cache.get(&cover) {
+                Some(image) => {
+                    window.set_has_list_cover(image.is_some());
+                    window.set_list_cover(image.unwrap_or_default());
+                }
+                None => wanted.push(cover),
+            }
+        }
+        let rows = around(window.get_first_song(), window.get_song_count());
+        wanted.extend(fill_rows(&window.get_songs(), rows, songs, size, cache));
+        let rows = around(window.get_first_playlist(), window.get_playlist_count());
+        wanted.extend(fill_rows(&entries, rows, playlists, size, cache));
+        loader.want(wanted);
+    });
+}
+
+fn around(first: i32, count: i32) -> Range<usize> {
+    let first = first.max(0) as usize;
+    first.saturating_sub(SPARE_ROWS)..first + count.max(0) as usize + SPARE_ROWS
+}
+
+/// Returns the covers that still have to be loaded.
+fn fill_rows<T: HasCover>(
+    model: &ModelRc<T>,
+    rows: Range<usize>,
+    filled: &mut Range<usize>,
+    size: u32,
+    cache: &mut Cache,
+) -> Vec<Cover> {
+    let rows = rows.start..rows.end.min(model.row_count());
+    for index in std::mem::replace(filled, rows.clone()).filter(|i| !rows.contains(i)) {
+        if let Some(mut row) = model.row_data(index).filter(HasCover::has_cover) {
+            row.set(None);
+            model.set_row_data(index, row);
+        }
+    }
+    let mut missing = Vec::new();
+    for index in rows {
+        let Some(mut row) = model.row_data(index).filter(|r| !r.has_cover() && !r.url().is_empty()) else { continue };
+        let cover = Cover { url: row.url().to_owned(), size };
+        match cache.get(&cover) {
+            Some(Some(image)) => {
+                row.set(Some(image));
+                model.set_row_data(index, row);
+            }
+            Some(None) => {}
+            None => missing.push(cover),
+        }
+    }
+    missing
+}
+
+/// Puts the songs in random order.
+fn mix<T>(items: &mut [T]) {
+    for i in (1..items.len()).rev() {
+        let random = getrandom::u64().unwrap_or_else(|_| now_ms());
+        items.swap(i, (random % (i as u64 + 1)) as usize);
+    }
+}
+
+fn show_in_tray(tray: &Tray, state: &State) {
+    tray.set_ready(state.connected && state.logged_in);
+    tray.set_playing(state.playing);
+    tray.set_song(match state.title.as_str() {
+        "" => SharedString::new(),
+        // Windows cuts longer tooltips off.
+        title => format!("{title} - {}", state.artist).chars().take(100).collect::<String>().into(),
+    });
 }
 
 fn show(window: &MainWindow, state: &State) {
@@ -450,37 +763,50 @@ fn song_link(uri: &str) -> Option<String> {
     plain.then(|| format!("https://open.spotify.com/track/{id}"))
 }
 
-fn load_covers(queue: Receiver<String>, app: &App) {
-    let agent: ureq::Agent =
-        ureq::Agent::config_builder().timeout_global(Some(COVER_TIMEOUT)).build().into();
+/// Follows the current song: its cover and a matching window color.
+fn load_current_cover(queue: Receiver<String>, app: &App) {
+    let agent = covers::agent();
     while let Ok(mut url) = queue.recv() {
         // Skipping quickly through songs: only the newest cover matters.
         while let Ok(newer) = queue.try_recv() {
             url = newer;
         }
-        let pixels = if url.is_empty() { None } else { fetch_cover(&agent, &url) };
+        let cover = Cover { url, size: COVER_SIZE };
+        let pixels = if cover.url.is_empty() { None } else { covers::fetch(&agent, &cover) };
         app.ui(move |window| {
             window.set_has_cover(pixels.is_some());
+            let [r, g, b] = pixels.as_ref().map_or(covers::NO_TINT, covers::tint);
+            window.set_tint(Color::from_rgb_u8(r, g, b));
             window.set_cover(pixels.map(Image::from_rgb8).unwrap_or_default());
         });
     }
 }
-
-fn fetch_cover(agent: &ureq::Agent, url: &str) -> Option<SharedPixelBuffer<Rgb8Pixel>> {
-    let bytes = agent.get(url).call().ok()?.body_mut().read_to_vec().ok()?;
-    let cover = image::load_from_memory(&bytes).ok()?.thumbnail(COVER_SIZE, COVER_SIZE).to_rgb8();
-    Some(SharedPixelBuffer::clone_from_slice(cover.as_raw(), cover.width(), cover.height()))
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{clock, song_link};
+    use super::{around, clock, mix, song_link};
 
     #[test]
     fn formats_times() {
         assert_eq!(clock(0), "0:00");
         assert_eq!(clock(65_999), "1:05");
         assert_eq!(clock(3_600_000), "60:00");
+    }
+
+    #[test]
+    fn mixing_keeps_every_song() {
+        let mut songs: Vec<u32> = (0..200).collect();
+        mix(&mut songs);
+        assert!(!songs.is_sorted());
+        songs.sort();
+        assert!(songs.into_iter().eq(0..200));
+        mix::<u32>(&mut []);
+    }
+
+    #[test]
+    fn covers_are_loaded_a_little_ahead() {
+        assert_eq!(around(0, 10), 0..16);
+        assert_eq!(around(100, 10), 94..116);
+        assert_eq!(around(-1, 0), 0..6);
     }
 
     #[test]

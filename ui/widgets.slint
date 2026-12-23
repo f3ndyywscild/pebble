@@ -2,8 +2,10 @@ export global Theme {
     out property <color> background: #15171c;
     out property <color> surface: #20242c;
     out property <color> track: #343a46;
+    // Lies over the tinted background, so it only lightens what is below.
+    out property <color> hover: #ffffff14;
     out property <color> text: #eef0f4;
-    out property <color> muted: #959cab;
+    out property <color> muted: #a6adbb;
     out property <color> accent: #f2a65a;
     out property <string> icons: "Segoe Fluent Icons";
 }
@@ -21,10 +23,10 @@ export component IconButton inherits Rectangle {
     accessible-enabled: root.enabled;
     accessible-action-default => { if (root.enabled) { root.clicked(); } }
 
-    width: 36px;
-    height: 36px;
-    border-radius: 18px;
-    background: root.primary ? Theme.accent : (touch.has-hover && root.enabled ? Theme.track : transparent);
+    width: root.primary ? 40px : 36px;
+    height: self.width;
+    border-radius: self.width / 2;
+    background: root.primary ? (touch.has-hover ? Theme.accent.brighter(12%) : Theme.accent) : (touch.has-hover && root.enabled ? Theme.hover : transparent);
     opacity: root.enabled ? 1 : 0.4;
 
     Text {
@@ -37,16 +39,26 @@ export component IconButton inherits Rectangle {
         width: 100%;
         height: 100%;
     }
+    // Shows that a setting is on without relying on color alone.
+    if root.active: Rectangle {
+        y: parent.height - 5px;
+        width: 4px;
+        height: 4px;
+        border-radius: 2px;
+        background: Theme.accent;
+    }
 
     touch := TouchArea {
         enabled: root.enabled;
         mouse-cursor: MouseCursor.pointer;
         clicked => { root.clicked(); }
+        Tooltip { text: @markdown("\{root.label}"); }
     }
 }
 
 export component TextButton inherits Rectangle {
     in property <string> text;
+    in property <string> icon;
     in property <bool> enabled: true;
     in property <bool> primary;
     callback clicked();
@@ -57,20 +69,29 @@ export component TextButton inherits Rectangle {
     accessible-action-default => { if (root.enabled) { root.clicked(); } }
 
     height: 36px;
-    min-width: label.preferred-width + 32px;
-    border-radius: 6px;
-    background: root.primary ? Theme.accent : (touch.has-hover && root.enabled ? Theme.track : Theme.surface);
+    border-radius: 18px;
+    background: root.primary ? (touch.has-hover && root.enabled ? Theme.accent.brighter(12%) : Theme.accent) : (touch.has-hover && root.enabled ? #ffffff2a : #ffffff18);
     opacity: root.enabled ? 1 : 0.4;
 
-    label := Text {
-        text: root.text;
-        font-size: 14px;
-        font-weight: root.primary ? 600 : 400;
-        color: root.primary ? Theme.background : Theme.text;
-        horizontal-alignment: center;
-        vertical-alignment: center;
-        width: 100%;
-        height: 100%;
+    HorizontalLayout {
+        padding-left: 18px;
+        padding-right: 18px;
+        spacing: 8px;
+        alignment: center;
+        if root.icon != "": Text {
+            text: root.icon;
+            font-family: Theme.icons;
+            font-size: 14px;
+            color: root.primary ? Theme.background : Theme.text;
+            vertical-alignment: center;
+        }
+        Text {
+            text: root.text;
+            font-size: 14px;
+            font-weight: 600;
+            color: root.primary ? Theme.background : Theme.text;
+            vertical-alignment: center;
+        }
     }
 
     touch := TouchArea {
@@ -88,6 +109,7 @@ export component Bar inherits Rectangle {
 
     property <float> pointer: clamp(touch.mouse-x / root.width, 0, 1);
     property <float> shown: touch.pressed ? root.pointer : clamp(root.value, 0, 1);
+    property <bool> busy: touch.has-hover || touch.pressed;
 
     accessible-role: slider;
     accessible-label: root.label;
@@ -116,7 +138,15 @@ export component Bar inherits Rectangle {
         width: parent.width * root.shown;
         height: 4px;
         border-radius: 2px;
-        background: touch.has-hover || touch.pressed ? Theme.accent : Theme.text;
+        background: root.busy ? Theme.accent : Theme.text;
+    }
+    if root.busy && root.enabled: Rectangle {
+        x: clamp(root.width * root.shown - 6px, 0px, root.width - 12px);
+        y: (parent.height - self.height) / 2;
+        width: 12px;
+        height: 12px;
+        border-radius: 6px;
+        background: Theme.text;
     }
 
     touch := TouchArea {
@@ -130,13 +160,66 @@ export component Bar inherits Rectangle {
     }
 }
 
-// One clickable line in a list: a title, and optionally details and a length.
+// A square picture with an icon while there is none, and an optional badge on top.
+export component Cover inherits Rectangle {
+    in property <image> source;
+    in property <bool> loaded;
+    in property <string> icon: "\u{ec4f}";
+    in property <string> badge;
+    in property <brush> plain: Theme.track;
+    in property <color> icon-color: Theme.muted;
+
+    background: root.plain;
+    border-radius: 4px;
+    clip: true;
+
+    if !root.loaded: Text {
+        text: root.icon;
+        font-family: Theme.icons;
+        font-size: root.width * 0.4;
+        color: root.icon-color;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        width: 100%;
+        height: 100%;
+    }
+    if root.loaded: Image {
+        source: root.source;
+        width: 100%;
+        height: 100%;
+        image-fit: ImageFit.contain;
+    }
+    if root.badge != "": Rectangle {
+        background: #000000a0;
+        Text {
+            text: root.badge;
+            font-family: Theme.icons;
+            font-size: root.width * 0.4;
+            color: white;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            width: 100%;
+            height: 100%;
+        }
+    }
+}
+
+// One clickable line in a list: a cover, a title, and optionally details and a length.
 export component Row inherits Rectangle {
     in property <string> title;
     in property <string> details;
     in property <string> length-text;
-    in property <string> icon;
+    in property <string> icon: "\u{ec4f}";
+    in property <image> cover;
+    in property <bool> has-cover;
+    in property <length> cover-size: 40px;
+    in property <brush> cover-plain: Theme.track;
+    in property <color> icon-color: Theme.muted;
     in property <bool> active;
+    // The page this row opens is the one on screen.
+    in property <bool> selected;
+    // Clicking plays the row, so show a play sign when pointing at it.
+    in property <bool> plays;
     callback chosen();
 
     accessible-role: button;
@@ -144,18 +227,24 @@ export component Row inherits Rectangle {
     accessible-action-default => { root.chosen(); }
 
     border-radius: 6px;
-    background: touch.has-hover ? Theme.surface : transparent;
+    background: touch.has-hover || root.selected ? Theme.hover : transparent;
 
     HorizontalLayout {
-        padding-left: 10px;
+        padding-left: 8px;
         padding-right: 14px;
-        spacing: 10px;
-        if root.icon != "": Text {
-            text: root.icon;
-            font-family: Theme.icons;
-            font-size: 14px;
-            color: root.active ? Theme.accent : Theme.muted;
-            vertical-alignment: center;
+        spacing: 12px;
+        VerticalLayout {
+            alignment: center;
+            Cover {
+                width: root.cover-size;
+                height: root.cover-size;
+                source: root.cover;
+                loaded: root.has-cover;
+                icon: root.icon;
+                plain: root.cover-plain;
+                icon-color: root.icon-color;
+                badge: !root.plays ? "" : touch.has-hover ? "\u{f5b0}" : root.active ? "\u{e767}" : "";
+            }
         }
         VerticalLayout {
             alignment: center;
@@ -164,6 +253,7 @@ export component Row inherits Rectangle {
             Text {
                 text: root.title;
                 font-size: 14px;
+                font-weight: root.selected || root.active ? 600 : 400;
                 color: root.active ? Theme.accent : Theme.text;
                 overflow: elide;
             }

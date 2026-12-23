@@ -1,5 +1,5 @@
 import { LineEdit, ListView } from "std-widgets.slint";
-import { Bar, IconButton, Row, TextButton, Theme } from "widgets.slint";
+import { Bar, Cover, IconButton, Row, TextButton, Theme } from "widgets.slint";
 
 export struct Song {
     title: string,
@@ -8,15 +8,23 @@ export struct Song {
     uri: string,
     // Place in the full playlist, which can hold entries that are not shown.
     position: int,
+    cover-url: string,
+    cover: image,
+    has-cover: bool,
 }
 
 export struct PlaylistEntry {
     name: string,
     id: string,
     uri: string,
+    cover-url: string,
+    large-cover-url: string,
+    cover: image,
+    has-cover: bool,
 }
 
 export enum Page { sign-in, key, pair, player }
+export enum ListKind { liked, playlist, search }
 export enum Link { dashboard, soloist-key, current-song }
 
 component Heading inherits Text {
@@ -120,18 +128,193 @@ component Setup inherits Rectangle {
     }
 }
 
+component PlayerBar inherits Rectangle {
+    in property <bool> ready;
+    in property <string> notice;
+    in property <string> track-title;
+    in property <string> track-uri;
+    in property <string> artist;
+    in property <image> cover;
+    in property <bool> has-cover;
+    in property <bool> playing;
+    in property <bool> shuffle;
+    in property <int> repeat;
+    in property <float> progress;
+    in property <string> elapsed;
+    in property <string> total;
+    in property <float> volume;
+    callback open-song();
+    callback toggle-play();
+    callback next();
+    callback previous();
+    callback toggle-shuffle();
+    callback cycle-repeat();
+    callback seek(float);
+    callback change-volume(float);
+    callback toggle-mute();
+
+    height: 84px;
+    background: Theme.surface;
+
+    HorizontalLayout {
+        padding: 12px;
+        padding-right: 16px;
+        spacing: 16px;
+
+        HorizontalLayout {
+            width: 230px;
+            spacing: 12px;
+            Cover {
+                width: 60px;
+                height: 60px;
+                source: root.cover;
+                loaded: root.has-cover;
+                accessible-role: button;
+                accessible-label: "Open this song in Spotify";
+                accessible-action-default => { root.open-song(); }
+                TouchArea {
+                    enabled: root.track-uri != "";
+                    mouse-cursor: MouseCursor.pointer;
+                    clicked => { root.open-song(); }
+                    Tooltip { text: @markdown("Open in Spotify"); }
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                spacing: 2px;
+                Text {
+                    text: root.track-title != "" ? root.track-title : "Nothing playing";
+                    font-size: 14px;
+                    font-weight: 600;
+                    color: Theme.text;
+                    overflow: elide;
+                }
+                Text {
+                    text: root.notice != "" ? root.notice : root.track-title != "" ? root.artist : "Pick a song to start";
+                    font-size: 12px;
+                    color: root.notice != "" ? Theme.accent : Theme.muted;
+                    overflow: elide;
+                }
+            }
+        }
+
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            HorizontalLayout {
+                alignment: center;
+                spacing: 6px;
+                VerticalLayout { alignment: center; IconButton { icon: "\u{e8b1}"; label: "Shuffle"; active: root.shuffle; enabled: root.ready; clicked => { root.toggle-shuffle(); } } }
+                VerticalLayout { alignment: center; IconButton { icon: "\u{f8ac}"; label: "Previous"; enabled: root.ready; clicked => { root.previous(); } } }
+                IconButton {
+                    icon: root.playing ? "\u{f8ae}" : "\u{f5b0}";
+                    label: root.playing ? "Pause" : "Play";
+                    primary: true;
+                    enabled: root.ready;
+                    clicked => { root.toggle-play(); }
+                }
+                VerticalLayout { alignment: center; IconButton { icon: "\u{f8ad}"; label: "Next"; enabled: root.ready; clicked => { root.next(); } } }
+                VerticalLayout {
+                    alignment: center;
+                    IconButton {
+                        icon: root.repeat == 2 ? "\u{e8ed}" : "\u{e8ee}";
+                        label: root.repeat == 2 ? "Repeat this song" : root.repeat == 1 ? "Repeat all" : "Repeat";
+                        active: root.repeat != 0;
+                        enabled: root.ready;
+                        clicked => { root.cycle-repeat(); }
+                    }
+                }
+            }
+            HorizontalLayout {
+                spacing: 8px;
+                Text { text: root.elapsed; color: Theme.muted; font-size: 11px; width: 34px; horizontal-alignment: right; vertical-alignment: center; }
+                Bar {
+                    label: "Position";
+                    horizontal-stretch: 1;
+                    enabled: root.ready;
+                    value: root.progress;
+                    released(v) => { root.seek(v); }
+                }
+                Text { text: root.total; color: Theme.muted; font-size: 11px; width: 34px; vertical-alignment: center; }
+            }
+        }
+
+        HorizontalLayout {
+            width: 150px;
+            spacing: 4px;
+            VerticalLayout {
+                alignment: center;
+                IconButton {
+                    icon: root.volume <= 0 ? "\u{e74f}" : root.volume < 0.5 ? "\u{e994}" : "\u{e995}";
+                    label: root.volume <= 0 ? "Unmute" : "Mute";
+                    enabled: root.ready;
+                    clicked => { root.toggle-mute(); }
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 1;
+                Bar {
+                    label: "Volume";
+                    enabled: root.ready;
+                    value: root.volume;
+                    released(v) => { root.change-volume(v); }
+                }
+            }
+        }
+    }
+}
+
+export component Tray inherits SystemTrayIcon {
+    in property <bool> playing;
+    in property <bool> ready;
+    in property <string> song;
+    callback open();
+    callback toggle-play();
+    callback next();
+    callback quit();
+
+    icon: @image-url("../assets/pebble.png");
+    tooltip: root.song != "" ? root.song : "Pebble";
+    clicked => { root.open(); }
+
+    Menu {
+        MenuItem { title: "Open Pebble"; activated => { root.open(); } }
+        MenuSeparator { }
+        MenuItem { title: root.playing ? "Pause" : "Play"; enabled: root.ready; activated => { root.toggle-play(); } }
+        MenuItem { title: "Next song"; enabled: root.ready; activated => { root.next(); } }
+        MenuSeparator { }
+        MenuItem { title: "Quit"; activated => { root.quit(); } }
+    }
+}
+
 export component MainWindow inherits Window {
     in property <Page> page: Page.player;
     in property <bool> busy;
     in property <string> message;
     in property <string> client-id;
+    // False while the window is hidden and only the tray icon is left.
+    in property <bool> shown: true;
+    // A dark color that matches the current cover.
+    in property <color> tint: #1c1e24;
 
     in property <[PlaylistEntry]> playlists;
     in property <[Song]> songs;
+    in property <ListKind> list-kind;
     in property <string> list-title;
     // Spotify address of the open playlist; empty for liked songs and search.
     in property <string> list-uri;
+    in property <image> list-cover;
+    in property <bool> has-list-cover;
+    // Changes with every new list, so the view can go back to the top.
+    in property <int> list-number;
     in property <bool> loading;
+
+    // Rows on screen; only these get covers.
+    out property <int> first-song;
+    out property <int> song-count;
+    out property <int> first-playlist;
+    out property <int> playlist-count;
 
     in property <bool> ready;
     in property <string> notice;
@@ -155,8 +338,13 @@ export component MainWindow inherits Window {
     callback open-link(Link);
     callback open-liked();
     callback open-playlist(int);
-    callback search(string);
+    // The second value is true when the user pressed Enter.
+    callback search(string, bool);
+    callback leave-search();
     callback play-song(int);
+    // The value says whether to shuffle.
+    callback play-all(bool);
+    callback view-changed();
 
     callback toggle-play();
     callback next();
@@ -165,19 +353,24 @@ export component MainWindow inherits Window {
     callback cycle-repeat();
     callback seek(float);
     callback change-volume(float);
+    callback toggle-mute();
     callback tick();
 
+    property <color> glow: root.tint;
+    animate glow { duration: 400ms; easing: ease-out; }
+
     title: root.playing && root.track-title != "" ? root.track-title + " - Pebble" : "Pebble";
+    icon: @image-url("../assets/pebble.png");
     background: Theme.background;
     default-font-family: "Segoe UI";
-    preferred-width: 880px;
-    preferred-height: 580px;
-    min-width: 720px;
-    min-height: 400px;
+    preferred-width: 940px;
+    preferred-height: 620px;
+    min-width: 760px;
+    min-height: 440px;
 
     Timer {
         interval: 500ms;
-        running: root.playing;
+        running: root.playing && root.shown;
         triggered => { root.tick(); }
     }
 
@@ -195,6 +388,8 @@ export component MainWindow inherits Window {
     if root.page == Page.player: keys := FocusScope {
         init => { self.focus(); }
         key-pressed(event) => {
+            // The second letter is the same key on a Russian keyboard.
+            if (event.modifiers.control && (event.text == "f" || event.text == "\u{430}")) { search-box.focus(); return accept; }
             if (!root.ready) { return reject; }
             if (event.text == " ") { root.toggle-play(); return accept; }
             if (event.text == Key.RightArrow && event.modifiers.control) { root.next(); return accept; }
@@ -202,49 +397,149 @@ export component MainWindow inherits Window {
             return reject;
         }
 
+        search-delay := Timer {
+            interval: 350ms;
+            running: false;
+            triggered => {
+                self.stop();
+                root.search(search-box.text, false);
+            }
+        }
+
+        Rectangle {
+            y: 0;
+            height: min(300px, parent.height);
+            background: @linear-gradient(180deg, root.glow 0%, Theme.background 100%);
+        }
+
         VerticalLayout {
             HorizontalLayout {
                 vertical-stretch: 1;
                 padding: 12px;
-                padding-bottom: 8px;
-                spacing: 16px;
+                padding-bottom: 0px;
+                spacing: 20px;
 
                 VerticalLayout {
-                    width: 210px;
+                    width: 230px;
                     spacing: 8px;
-                    LineEdit {
+                    search-box := LineEdit {
                         placeholder-text: "Search songs";
-                        accepted(text) => { if (text != "") { root.search(text); keys.focus(); } }
+                        edited(text) => {
+                            if (text == "") {
+                                search-delay.stop();
+                                root.leave-search();
+                            } else if (text.character-count >= 2) {
+                                // restart() alone does nothing while the timer is stopped.
+                                search-delay.start();
+                                search-delay.restart();
+                            }
+                        }
+                        accepted(text) => {
+                            search-delay.stop();
+                            if (text != "") { root.search(text, true); keys.focus(); }
+                        }
                     }
                     Row {
-                        height: 34px;
-                        icon: "\u{eb51}";
+                        height: 48px;
+                        cover-size: 36px;
+                        icon: "\u{eb52}";
+                        cover-plain: Theme.accent;
+                        icon-color: Theme.background;
                         title: "Liked songs";
-                        chosen => { root.open-liked(); }
+                        selected: root.list-kind == ListKind.liked;
+                        chosen => { search-box.text = ""; root.open-liked(); }
                     }
-                    ListView {
+                    playlists-view := ListView {
                         vertical-stretch: 1;
+                        property <int> first: floor(-self.content-y / 48px);
+                        property <int> count: ceil(self.visible-height / 48px) + 1;
+                        function update() {
+                            root.first-playlist = self.first;
+                            root.playlist-count = self.count;
+                            root.view-changed();
+                        }
+                        init => { self.update(); }
+                        changed first => { self.update(); }
+                        changed count => { self.update(); }
                         for playlist[i] in root.playlists: Row {
-                            height: 34px;
+                            height: 48px;
+                            cover-size: 36px;
+                            icon: "\u{e90b}";
+                            cover: playlist.cover;
+                            has-cover: playlist.has-cover;
                             title: playlist.name;
-                            active: root.list-uri != "" && playlist.uri == root.list-uri;
-                            chosen => { root.open-playlist(i); }
+                            selected: root.list-kind == ListKind.playlist && playlist.uri == root.list-uri;
+                            chosen => { search-box.text = ""; root.open-playlist(i); }
                         }
                     }
                 }
 
                 VerticalLayout {
                     horizontal-stretch: 1;
-                    spacing: 8px;
-                    Heading { text: root.list-title; overflow: elide; wrap: no-wrap; }
-                    if root.message != "" || root.loading: Body {
-                        text: root.message != "" ? root.message : "Loading...";
-                        color: root.message != "" ? Theme.accent : Theme.muted;
+                    spacing: 12px;
+                    HorizontalLayout {
+                        height: root.list-kind == ListKind.search ? 44px : 104px;
+                        spacing: 16px;
+                        if root.list-kind != ListKind.search: Cover {
+                            width: 104px;
+                            height: 104px;
+                            source: root.list-cover;
+                            loaded: root.list-kind == ListKind.playlist && root.has-list-cover;
+                            icon: root.list-kind == ListKind.liked ? "\u{eb52}" : "\u{e90b}";
+                            plain: root.list-kind == ListKind.liked ? Theme.accent : Theme.track;
+                            icon-color: root.list-kind == ListKind.liked ? Theme.background : Theme.muted;
+                        }
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            alignment: center;
+                            spacing: 2px;
+                            Text {
+                                text: root.list-title;
+                                font-size: root.list-kind == ListKind.search ? 18px : 26px;
+                                font-weight: 700;
+                                color: Theme.text;
+                                overflow: elide;
+                            }
+                            Text {
+                                text: root.message != "" ? root.message : root.loading ? "Loading..." : root.songs.length == 1 ? "1 song" : root.songs.length + " songs";
+                                font-size: 13px;
+                                color: root.message != "" ? Theme.accent : Theme.muted;
+                                overflow: elide;
+                            }
+                            if root.list-kind != ListKind.search: HorizontalLayout {
+                                padding-top: 8px;
+                                spacing: 8px;
+                                alignment: start;
+                                TextButton { text: "Play"; icon: "\u{f5b0}"; primary: true; enabled: root.ready && root.songs.length > 0; clicked => { root.play-all(false); } }
+                                TextButton { text: "Shuffle"; icon: "\u{e8b1}"; enabled: root.ready && root.songs.length > 0; clicked => { root.play-all(true); } }
+                            }
+                        }
                     }
-                    ListView {
+                    if root.songs.length == 0 && !root.loading && root.message == "": Body {
                         vertical-stretch: 1;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                        text: root.list-kind == ListKind.search ? "Nothing found. Try other words." : "No songs here yet.";
+                    }
+                    songs-view := ListView {
+                        vertical-stretch: 1;
+                        property <int> first: floor(-self.content-y / 52px);
+                        property <int> count: ceil(self.visible-height / 52px) + 1;
+                        property <int> list-number: root.list-number;
+                        function update() {
+                            root.first-song = self.first;
+                            root.song-count = self.count;
+                            root.view-changed();
+                        }
+                        init => { self.update(); }
+                        changed first => { self.update(); }
+                        changed count => { self.update(); }
+                        changed list-number => { self.content-y = 0; }
                         for song[i] in root.songs: Row {
-                            height: 46px;
+                            height: 52px;
+                            plays: true;
+                            cover: song.cover;
+                            has-cover: song.has-cover;
                             title: song.title;
                             details: song.artist;
                             length-text: song.length;
@@ -255,120 +550,30 @@ export component MainWindow inherits Window {
                 }
             }
 
-            Rectangle {
-                height: 84px;
-                background: Theme.surface;
-                HorizontalLayout {
-                    padding: 12px;
-                    spacing: 16px;
-
-                    HorizontalLayout {
-                        width: 230px;
-                        spacing: 12px;
-                        cover-area := Rectangle {
-                            width: 60px;
-                            height: 60px;
-                            background: Theme.track;
-                            accessible-role: button;
-                            accessible-label: "Open this song in Spotify";
-                            accessible-action-default => { root.open-link(Link.current-song); }
-                            if !root.has-cover: Text {
-                                text: "\u{e8d6}";
-                                font-family: Theme.icons;
-                                font-size: 22px;
-                                color: Theme.muted;
-                            }
-                            if root.has-cover: Image {
-                                source: root.cover;
-                                width: 100%;
-                                height: 100%;
-                                image-fit: ImageFit.contain;
-                            }
-                            TouchArea {
-                                enabled: root.track-uri != "";
-                                mouse-cursor: MouseCursor.pointer;
-                                clicked => { root.open-link(Link.current-song); }
-                            }
-                        }
-                        VerticalLayout {
-                            alignment: center;
-                            spacing: 2px;
-                            Text {
-                                text: root.track-title != "" ? root.track-title : "Nothing playing";
-                                font-size: 14px;
-                                font-weight: 600;
-                                color: Theme.text;
-                                overflow: elide;
-                            }
-                            Text {
-                                text: root.notice != "" ? root.notice : root.artist;
-                                font-size: 12px;
-                                color: root.notice != "" ? Theme.accent : Theme.muted;
-                                overflow: elide;
-                            }
-                        }
-                    }
-
-                    VerticalLayout {
-                        horizontal-stretch: 1;
-                        alignment: center;
-                        HorizontalLayout {
-                            alignment: center;
-                            spacing: 4px;
-                            IconButton { icon: "\u{e8b1}"; label: "Shuffle"; active: root.shuffle; enabled: root.ready; clicked => { root.toggle-shuffle(); } }
-                            IconButton { icon: "\u{e892}"; label: "Previous"; enabled: root.ready; clicked => { root.previous(); } }
-                            IconButton {
-                                icon: root.playing ? "\u{e769}" : "\u{e768}";
-                                label: root.playing ? "Pause" : "Play";
-                                primary: true;
-                                enabled: root.ready;
-                                clicked => { root.toggle-play(); }
-                            }
-                            IconButton { icon: "\u{e893}"; label: "Next"; enabled: root.ready; clicked => { root.next(); } }
-                            IconButton {
-                                icon: root.repeat == 2 ? "\u{e8ed}" : "\u{e8ee}";
-                                label: "Repeat";
-                                active: root.repeat != 0;
-                                enabled: root.ready;
-                                clicked => { root.cycle-repeat(); }
-                            }
-                        }
-                        HorizontalLayout {
-                            spacing: 8px;
-                            Text { text: root.elapsed; color: Theme.muted; font-size: 11px; width: 34px; horizontal-alignment: right; vertical-alignment: center; }
-                            Bar {
-                                label: "Position";
-                                horizontal-stretch: 1;
-                                enabled: root.ready;
-                                value: root.progress;
-                                released(v) => { root.seek(v); }
-                            }
-                            Text { text: root.total; color: Theme.muted; font-size: 11px; width: 34px; vertical-alignment: center; }
-                        }
-                    }
-
-                    HorizontalLayout {
-                        width: 130px;
-                        spacing: 8px;
-                        Text {
-                            text: "\u{e767}";
-                            font-family: Theme.icons;
-                            font-size: 15px;
-                            color: Theme.muted;
-                            vertical-alignment: center;
-                        }
-                        VerticalLayout {
-                            alignment: center;
-                            horizontal-stretch: 1;
-                            Bar {
-                                label: "Volume";
-                                enabled: root.ready;
-                                value: root.volume;
-                                released(v) => { root.change-volume(v); }
-                            }
-                        }
-                    }
-                }
+            PlayerBar {
+                ready: root.ready;
+                notice: root.notice;
+                track-title: root.track-title;
+                track-uri: root.track-uri;
+                artist: root.artist;
+                cover: root.cover;
+                has-cover: root.has-cover;
+                playing: root.playing;
+                shuffle: root.shuffle;
+                repeat: root.repeat;
+                progress: root.progress;
+                elapsed: root.elapsed;
+                total: root.total;
+                volume: root.volume;
+                open-song => { root.open-link(Link.current-song); }
+                toggle-play => { root.toggle-play(); }
+                next => { root.next(); }
+                previous => { root.previous(); }
+                toggle-shuffle => { root.toggle-shuffle(); }
+                cycle-repeat => { root.cycle-repeat(); }
+                seek(v) => { root.seek(v); }
+                change-volume(v) => { root.change-volume(v); }
+                toggle-mute => { root.toggle-mute(); }
             }
         }
     }

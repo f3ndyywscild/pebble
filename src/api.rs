@@ -12,6 +12,9 @@ const LONGEST_WAIT: u64 = 15;
 /// Spotify allows ten search results per request for personal apps.
 const SEARCH_PAGE: usize = 10;
 const SEARCH_PAGES: usize = 3;
+/// Smallest widths that still look sharp in a list and above a list.
+const SMALL_COVER: u64 = 60;
+const LARGE_COVER: u64 = 200;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Track {
@@ -21,6 +24,7 @@ pub struct Track {
     pub duration_ms: u64,
     /// Place in the full playlist, counting entries that cannot be shown.
     pub position: usize,
+    pub cover_url: String,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -28,6 +32,8 @@ pub struct Playlist {
     pub id: String,
     pub name: String,
     pub uri: String,
+    pub cover_url: String,
+    pub large_cover_url: String,
 }
 
 pub enum Start {
@@ -223,8 +229,15 @@ impl Api {
         }
     }
 
-    pub fn search(&self, text: &str, mut on_page: impl FnMut(Vec<Track>) -> bool) -> Result<(), ApiError> {
-        for page in 0..SEARCH_PAGES {
+    /// Asks for more results only when `thorough`, to go easy on Spotify's
+    /// request limit while the user is still typing.
+    pub fn search(
+        &self,
+        text: &str,
+        thorough: bool,
+        mut on_page: impl FnMut(Vec<Track>) -> bool,
+    ) -> Result<(), ApiError> {
+        for page in 0..if thorough { SEARCH_PAGES } else { 1 } {
             let offset = page * SEARCH_PAGE;
             let reply = self.call(
                 &format!("{API}search"),
@@ -269,10 +282,30 @@ fn parse_playlists(page: &Value) -> Vec<Playlist> {
         .as_array()
         .into_iter()
         .flatten()
-        .map(|p| Playlist { id: text(&p["id"]), name: text(&p["name"]), uri: text(&p["uri"]) })
+        .map(|p| Playlist {
+            id: text(&p["id"]),
+            name: text(&p["name"]),
+            uri: text(&p["uri"]),
+            cover_url: pick_image(&p["images"], SMALL_COVER),
+            large_cover_url: pick_image(&p["images"], LARGE_COVER),
+        })
         // IDs go into a URL path, so only plain ones are accepted.
         .filter(|p| !p.id.is_empty() && p.id.bytes().all(|b| b.is_ascii_alphanumeric()))
         .collect()
+}
+
+/// The smallest picture that is wide enough, else the widest one. Pictures that
+/// users uploaded come without a width.
+fn pick_image(images: &Value, width: u64) -> String {
+    let mut known: Vec<_> = images
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|i| Some((i["width"].as_u64().unwrap_or(u64::MAX), i["url"].as_str()?)))
+        .filter(|(_, url)| url.starts_with("https://"))
+        .collect();
+    known.sort_by_key(|(w, _)| *w);
+    known.iter().find(|(w, _)| *w >= width).or(known.last()).map(|(_, url)| url.to_string()).unwrap_or_default()
 }
 
 fn parse_items(items: &[Value], start: usize) -> Vec<Track> {
@@ -297,6 +330,7 @@ fn parse_track(track: &Value, position: usize) -> Option<Track> {
         uri: uri.to_owned(),
         duration_ms: track["duration_ms"].as_u64().unwrap_or(0),
         position,
+        cover_url: pick_image(&track["album"]["images"], SMALL_COVER),
     })
 }
 
@@ -343,6 +377,19 @@ mod tests {
         let found: Vec<_> = tracks.iter().map(|t| (t.title.as_str(), t.position)).collect();
         assert_eq!(found, [("one", 50), ("two", 53)]);
         assert_eq!(tracks[0].artist, "A, B");
+    }
+
+    #[test]
+    fn picks_the_smallest_sharp_picture() {
+        let image = |width: Value, name: &str| json!({"width": width, "url": format!("https://i/{name}")});
+        let album = json!([image(json!(640), "l"), image(json!(300), "m"), image(json!(64), "s")]);
+        assert_eq!(pick_image(&album, 60), "https://i/s");
+        assert_eq!(pick_image(&album, 200), "https://i/m");
+        assert_eq!(pick_image(&album, 2000), "https://i/l");
+        assert_eq!(pick_image(&json!([image(Value::Null, "own")]), 60), "https://i/own");
+        assert_eq!(pick_image(&json!([{"width": 64, "url": "http://plain"}]), 60), "");
+        assert_eq!(pick_image(&json!([]), 60), "");
+        assert_eq!(pick_image(&Value::Null, 60), "");
     }
 
     #[test]
