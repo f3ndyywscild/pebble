@@ -39,6 +39,7 @@ component Setup inherits Rectangle {
     in property <string> saved-client-id;
     callback sign-in(string);
     callback install(string);
+    callback change-key();
     callback open-link(Link);
 
     VerticalLayout {
@@ -104,6 +105,10 @@ component Setup inherits Rectangle {
                     Body { text: "1. Open the Spotify app on this computer and play any song."; }
                     Body { text: "2. Click the device icon at the bottom right and choose Pebble."; }
                     Body { text: "If Windows asks about network access for Soloist, allow private networks. This page continues by itself."; }
+                    HorizontalLayout {
+                        alignment: start;
+                        TextButton { text: "Use another key"; clicked => { root.change-key(); } }
+                    }
                 }
 
                 if root.message != "": Body {
@@ -146,6 +151,7 @@ export component MainWindow inherits Window {
 
     callback sign-in(string);
     callback install(string);
+    callback change-key();
     callback open-link(Link);
     callback open-liked();
     callback open-playlist(int);
@@ -182,6 +188,7 @@ export component MainWindow inherits Window {
         saved-client-id: root.client-id;
         sign-in(id) => { root.sign-in(id); }
         install(key) => { root.install(key); }
+        change-key => { root.change-key(); }
         open-link(link) => { root.open-link(link); }
     }
 

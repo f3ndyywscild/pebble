@@ -1,11 +1,13 @@
 //! Downloads Spotify Soloist and keeps it running while Pebble is open.
 
 use std::fs::{self, File};
-use std::io::{Cursor, Write};
+use std::io::{BufRead, BufReader, Cursor, Read, Write};
 use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use win32job::Job;
 
@@ -20,13 +22,31 @@ const MAX_QUICK_EXITS: u32 = 5;
 const QUICK_EXIT: Duration = Duration::from_secs(30);
 const UPDATE_RETRY: Duration = Duration::from_secs(60);
 
+/// What Soloist logs when Spotify does not accept the user's key.
+const KEY_REFUSED: &str = "login failed while API key is configured";
+
+pub enum Notice {
+    /// Something Pebble is still working on; empty once it is solved.
+    Problem(String),
+    KeyRefused,
+}
+
 pub struct Engine {
     folder: PathBuf,
+    /// Held while the program or key is replaced, so nothing starts meanwhile.
+    setup: Mutex<()>,
+    child: Mutex<Option<Child>>,
+    stopped_for_setup: AtomicBool,
 }
 
 impl Engine {
     pub fn new(root: &Path) -> Self {
-        Engine { folder: root.join("soloist") }
+        Engine {
+            folder: root.join("soloist"),
+            setup: Mutex::default(),
+            child: Mutex::default(),
+            stopped_for_setup: AtomicBool::new(false),
+        }
     }
 
     pub fn data_dir(&self) -> PathBuf {
@@ -50,7 +70,20 @@ impl Engine {
         let _ = fs::write(self.folder.join("paired"), "");
     }
 
-    pub fn install(&self) -> Result<(), String> {
+    /// Installs the current Soloist and gives it this key. A running Soloist
+    /// is stopped first; `run` starts it again afterwards.
+    pub fn set_up(&self, key: &str) -> Result<(), String> {
+        let _setup = self.setup.lock().unwrap();
+        if let Some(child) = self.child.lock().unwrap().as_mut() {
+            self.stopped_for_setup.store(true, SeqCst);
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        self.install()?;
+        self.save_key(key)
+    }
+
+    fn install(&self) -> Result<(), String> {
         let agent: ureq::Agent =
             ureq::Agent::config_builder().timeout_global(Some(DOWNLOAD_TIMEOUT)).build().into();
         let archive = agent
@@ -71,7 +104,7 @@ impl Engine {
     }
 
     /// Hands the key to Soloist, which stores it. Pebble keeps no copy.
-    pub fn save_key(&self, key: &str) -> Result<(), String> {
+    fn save_key(&self, key: &str) -> Result<(), String> {
         let mut child = Command::new(self.exe())
             .arg("setup-api-key")
             .arg("--data-dir")
@@ -93,9 +126,8 @@ impl Engine {
     }
 
     /// Runs Soloist until Pebble closes, restarting it when it stops.
-    /// Returns only when it keeps failing. `report` gets problems that Pebble
-    /// is still working on, and an empty text once they are solved.
-    pub fn run(&self, report: impl Fn(String)) -> String {
+    /// Returns only when it keeps failing.
+    pub fn run(&self, report: impl Fn(Notice)) -> String {
         let job = match kill_on_close_job() {
             Ok(job) => job,
             Err(e) => return format!("Could not prepare Soloist: {e}"),
@@ -103,14 +135,18 @@ impl Engine {
         let mut quick_exits = 0;
         while quick_exits < MAX_QUICK_EXITS {
             let started = Instant::now();
-            let code = self.spawn(&job).and_then(|mut child| child.wait()).map(|status| status.code());
-            if matches!(code, Ok(Some(EXIT_EXPIRED))) {
+            let code = self.run_once(&job, &report);
+            if self.stopped_for_setup.swap(false, SeqCst) {
+                quick_exits = 0;
+                continue;
+            }
+            if code == Some(EXIT_EXPIRED) {
                 // Often just a missing connection, so keep trying.
-                while let Err(e) = self.install() {
-                    report(format!("Soloist needs an update. {e}"));
+                while let Err(e) = self.update() {
+                    report(Notice::Problem(format!("Soloist needs an update. {e}")));
                     std::thread::sleep(UPDATE_RETRY);
                 }
-                report(String::new());
+                report(Notice::Problem(String::new()));
                 quick_exits += 1;
                 continue;
             }
@@ -118,6 +154,33 @@ impl Engine {
             std::thread::sleep(Duration::from_secs(2 * u64::from(quick_exits)));
         }
         "Soloist keeps stopping. Restart Pebble to try again.".into()
+    }
+
+    fn update(&self) -> Result<(), String> {
+        let _setup = self.setup.lock().unwrap();
+        self.install()
+    }
+
+    /// Starts Soloist, follows its log until it ends and returns its exit code.
+    fn run_once(&self, job: &Job, report: &impl Fn(Notice)) -> Option<i32> {
+        let output = {
+            let _setup = self.setup.lock().unwrap();
+            let mut child = self.spawn(job).ok()?;
+            let output = child.stdout.take();
+            *self.child.lock().unwrap() = Some(child);
+            output
+        };
+        if let Some(output) = output {
+            watch_log(output, || {
+                // Pairing has to be done again with the next key.
+                let _ = fs::remove_file(self.folder.join("paired"));
+                report(Notice::KeyRefused);
+            });
+        }
+        let mut child = self.child.lock().unwrap();
+        let code = child.as_mut().and_then(|c| c.wait().ok()).and_then(|status| status.code());
+        *child = None;
+        code
     }
 
     fn spawn(&self, job: &Job) -> std::io::Result<Child> {
@@ -131,8 +194,10 @@ impl Engine {
             .arg(self.data_dir())
             .arg("--cache-dir")
             .arg(self.folder.join("cache"))
+            // Until pairing worked, the full log is needed to notice a bad key.
+            .args((!self.is_paired()).then_some("--verbose"))
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(File::create(self.folder.join("soloist.log")).map_or_else(|_| Stdio::null(), Stdio::from))
             .creation_flags(CREATE_NO_WINDOW)
             .spawn()?;
@@ -141,6 +206,18 @@ impl Engine {
             return Err(std::io::Error::other(e.to_string()));
         }
         Ok(child)
+    }
+}
+
+/// Reads the log to its end, keeping none of it.
+fn watch_log(output: impl Read, on_key_refused: impl Fn()) {
+    let mut reader = BufReader::new(output);
+    let mut line = Vec::new();
+    while matches!(reader.read_until(b'\n', &mut line), Ok(n) if n > 0) {
+        if String::from_utf8_lossy(&line).contains(KEY_REFUSED) {
+            on_key_refused();
+        }
+        line.clear();
     }
 }
 
@@ -218,6 +295,16 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
         assert_eq!(result, Ok(()));
         assert!(installed && !ready, "a key is still needed after installing");
+    }
+
+    #[test]
+    fn notices_a_refused_key_in_the_log() {
+        let refusals = std::cell::Cell::new(0);
+        let log = b"I ready\n\xff\xfe odd bytes\nW [/f:628 ] login failed while API key is configured (action_id=1)\nI end";
+        watch_log(&log[..], || refusals.set(refusals.get() + 1));
+        assert_eq!(refusals.get(), 1);
+        watch_log(&b"I waiting for login\n"[..], || refusals.set(9));
+        assert_eq!(refusals.get(), 1);
     }
 
     #[test]

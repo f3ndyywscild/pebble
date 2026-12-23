@@ -6,7 +6,7 @@ mod engine;
 mod soloist;
 
 use api::{Api, ApiError, Start, Track};
-use engine::{Engine, DEVICE_NAME};
+use engine::{Engine, Notice, DEVICE_NAME};
 use slint::{ComponentHandle, Image, Model, Rgb8Pixel, SharedPixelBuffer, SharedString, VecModel, Weak};
 use soloist::{now_ms, Command, Repeat, State};
 use std::path::PathBuf;
@@ -118,6 +118,14 @@ impl App {
         window.on_install(move |key| app.install(key.trim().to_owned()));
 
         let app = self.clone();
+        window.on_change_key(move || {
+            app.ui(|w| {
+                w.set_message(SharedString::new());
+                w.set_page(Page::Key);
+            })
+        });
+
+        let app = self.clone();
         window.on_open_link(move |link| {
             let url = match link {
                 Link::Dashboard => "https://developer.spotify.com/dashboard".to_owned(),
@@ -171,7 +179,7 @@ impl App {
             w.set_message(SharedString::new());
         });
         self.background(move |app| {
-            let result = app.engine.install().and_then(|()| app.engine.save_key(&key));
+            let result = app.engine.set_up(&key);
             if result.is_ok() {
                 app.start_player();
             }
@@ -188,7 +196,13 @@ impl App {
     fn start_player(&self) {
         let Some(queue) = self.queue.lock().unwrap().take() else { return };
         self.background(|app| {
-            let problem = app.engine.run(|text| app.message(text));
+            let problem = app.engine.run(|notice| match notice {
+                Notice::Problem(text) => app.message(text),
+                Notice::KeyRefused => app.ui(|w| {
+                    w.set_page(Page::Key);
+                    w.set_message("Spotify refused this Soloist key. Click \"Get a key\", make a new one and paste it here.".into());
+                }),
+            });
             app.message(problem);
         });
 
