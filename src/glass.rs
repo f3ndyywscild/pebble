@@ -7,22 +7,52 @@ use slint::{Rgb8Pixel, Rgba8Pixel, SharedPixelBuffer};
 
 /// The cover is reduced to this many cells each way; fewer means more blur.
 const GRID: usize = 12;
-/// Brightest backdrop channel; keeps white and muted text readable.
-const LEVEL: f32 = 56.0;
-/// Darkest backdrop channel; on pure black, glass would only be an outline.
-const FLOOR: f32 = 16.0;
-/// Dark covers are brightened by at most this much.
-const MAX_GAIN: f32 = 2.0;
 const SATURATION: f32 = 1.25;
+/// Covers darker than this stay darker than others, instead of turning their
+/// noise into colors.
+const DIM: f32 = 28.0;
 
+/// Colors and light of one theme. Text has to stay readable on it, which the
+/// tests check with the text colors from widgets.slint.
+struct Look {
+    /// The gradient shown without a cover: top left, top right, bottom left,
+    /// bottom right.
+    corners: [Color; 4],
+    /// What black and the brightest part of a cover become.
+    cover: [f32; 2],
+    /// Turn the dark parts of a cover into pale versions of its main color.
+    pale: bool,
+    /// How much of the backdrop glass lets through, and how much white it adds.
+    glass: [f32; 2],
+    shadow: f32,
+    /// Strength of the rim in the shade, and what the light adds to it.
+    rim: [f32; 2],
+}
+
+const DARK: Look = Look {
+    corners: [[74.0, 40.0, 134.0], [54.0, 42.0, 126.0], [72.0, 28.0, 92.0], [24.0, 16.0, 50.0]],
+    cover: [16.0, 54.0],
+    pale: false,
+    glass: [0.86, 0.08],
+    shadow: 0.30,
+    rim: [0.07, 0.26],
+};
+
+const LIGHT: Look = Look {
+    corners: [[204.0, 186.0, 248.0], [220.0, 208.0, 252.0], [240.0, 204.0, 234.0], [234.0, 228.0, 250.0]],
+    cover: [184.0, 242.0],
+    pale: true,
+    glass: [0.55, 0.45],
+    shadow: 0.13,
+    rim: [0.40, 0.55],
+};
 // Shape of the glass, before screen scaling.
 const BEVEL: f32 = 18.0;
 const BEND: f32 = 90.0;
 const SHADOW_SIZE: f32 = 26.0;
 const SHADOW_DROP: f32 = 8.0;
-const SHADOW: f32 = 0.30;
 /// Where the light comes from: above, slightly from the left.
-const LIGHT: [f32; 2] = [-0.5, -0.866];
+const LIGHT_FROM: [f32; 2] = [-0.5, -0.866];
 
 type Color = [f32; 3];
 
@@ -36,22 +66,10 @@ pub struct Pane {
     pub radius: f32,
 }
 
-/// The cover as a few blurred cells.
+/// The cover as a few blurred cells, from 0 to 1. Empty without a cover.
+#[derive(Default)]
 pub struct Backdrop {
-    cells: Vec<Color>,
-}
-
-impl Default for Backdrop {
-    /// Shown until there is a cover: slate, lighter towards the top left.
-    fn default() -> Self {
-        let cells = (0..GRID * GRID)
-            .map(|i| {
-                let far = ((i % GRID) + (i / GRID)) as f32 / (2 * GRID - 2) as f32;
-                [46.0 - 24.0 * far, 52.0 - 26.0 * far, 64.0 - 30.0 * far]
-            })
-            .collect();
-        Backdrop { cells }
-    }
+    cover: Vec<Color>,
 }
 
 impl Backdrop {
@@ -69,7 +87,7 @@ impl Backdrop {
             }
             *count += 1.0;
         }
-        let mut cells: Vec<Color> = sums
+        let mut cover: Vec<Color> = sums
             .into_iter()
             .map(|(sum, count)| {
                 let color = sum.map(|total| total / count.max(1.0));
@@ -77,13 +95,55 @@ impl Backdrop {
                 color.map(|c| (gray + (c - gray) * SATURATION).max(0.0))
             })
             .collect();
-        let brightest = cells.iter().flatten().copied().fold(1.0, f32::max);
-        let gain = (LEVEL / brightest).min(MAX_GAIN);
-        cells.iter_mut().flatten().for_each(|c| *c = FLOOR + *c * gain * (LEVEL - FLOOR) / LEVEL);
-        Backdrop { cells }
+        let brightest = cover.iter().flatten().copied().fold(DIM, f32::max);
+        cover.iter_mut().flatten().for_each(|c| *c /= brightest);
+        Backdrop { cover }
     }
 
-    /// The four cells around a place and how much each counts (cubic B-spline,
+    /// The average color at full brightness; colorful cells count more.
+    fn main_color(&self) -> Color {
+        let mut sum = [0.01f32; 3];
+        for cell in &self.cover {
+            let high = cell.iter().copied().fold(0.0, f32::max);
+            let low = cell.iter().copied().fold(1.0, f32::min);
+            for (total, c) in sum.iter_mut().zip(cell) {
+                *total += c * (0.05 + high - low);
+            }
+        }
+        let high = sum.iter().copied().fold(0.0, f32::max);
+        sum.map(|total| total / high)
+    }
+
+    fn cells(&self, look: &Look) -> Cells {
+        let [top_left, top_right, bottom_left, bottom_right] = look.corners;
+        let mix = |a: f32, b: f32, share: f32| a + (b - a) * share;
+        let main = self.main_color();
+        let cell = |i: usize| -> Color {
+            if let Some(cover) = self.cover.get(i) {
+                let to_look = |c: f32| mix(look.cover[0], look.cover[1], c);
+                if !look.pale {
+                    return cover.map(to_look);
+                }
+                let bright = cover.iter().copied().fold(0.0, f32::max);
+                return std::array::from_fn(|c| {
+                    let own = if bright > 0.0 { cover[c] / bright } else { main[c] };
+                    to_look(mix(main[c], own, bright)) * mix(0.94, 1.0, bright)
+                });
+            }
+            let across = (i % GRID) as f32 / (GRID - 1) as f32;
+            let down = (i / GRID) as f32 / (GRID - 1) as f32;
+            std::array::from_fn(|c| {
+                mix(mix(top_left[c], top_right[c], across), mix(bottom_left[c], bottom_right[c], across), down)
+            })
+        };
+        Cells((0..GRID * GRID).map(cell).collect())
+    }
+}
+
+/// The backdrop in the colors of a theme.
+struct Cells(Vec<Color>);
+
+impl Cells {    /// The four cells around a place and how much each counts (cubic B-spline,
     /// so no cell borders show).
     fn weights(place: f32) -> [(usize, f32); 4] {
         let place = place.clamp(0.0, 1.0) * GRID as f32 - 0.5;
@@ -103,7 +163,7 @@ impl Backdrop {
     fn line(&self, v: f32) -> [Color; GRID] {
         let rows = Self::weights(v);
         std::array::from_fn(|column| {
-            std::array::from_fn(|c| rows.iter().map(|(row, share)| self.cells[row * GRID + column][c] * share).sum())
+            std::array::from_fn(|c| rows.iter().map(|(row, share)| self.0[row * GRID + column][c] * share).sum())
         })
     }
 
@@ -135,12 +195,21 @@ impl Pane {
 }
 
 /// Paints the whole background of a window of this size.
-pub fn paint(backdrop: &Backdrop, width: u32, height: u32, scale: f32, panes: &[Pane]) -> SharedPixelBuffer<Rgb8Pixel> {
+pub fn paint(
+    backdrop: &Backdrop,
+    light: bool,
+    width: u32,
+    height: u32,
+    scale: f32,
+    panes: &[Pane],
+) -> SharedPixelBuffer<Rgb8Pixel> {
     let mut picture = SharedPixelBuffer::<Rgb8Pixel>::new(width, height);
     if width == 0 || height == 0 {
         return picture;
     }
-    let columns: Vec<_> = (0..width).map(|x| Backdrop::weights((x as f32 + 0.5) / width as f32)).collect();
+    let look = if light { &LIGHT } else { &DARK };
+    let cells = &backdrop.cells(look);
+    let columns: Vec<_> = (0..width).map(|x| Cells::weights((x as f32 + 0.5) / width as f32)).collect();
     let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
     let rows = (height as usize).div_ceil(workers);
     std::thread::scope(|scope| {
@@ -149,7 +218,7 @@ pub fn paint(backdrop: &Backdrop, width: u32, height: u32, scale: f32, panes: &[
             scope.spawn(move || {
                 for (i, line) in pixels.chunks_mut(width as usize).enumerate() {
                     let y = part * rows + i;
-                    paint_line(backdrop, line, y, height, scale, panes, columns);
+                    paint_line(cells, look, line, y, height, scale, panes, columns);
                 }
             });
         }
@@ -157,8 +226,10 @@ pub fn paint(backdrop: &Backdrop, width: u32, height: u32, scale: f32, panes: &[
     picture
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_line(
-    backdrop: &Backdrop,
+    backdrop: &Cells,
+    look: &Look,
     line: &mut [Rgb8Pixel],
     y: usize,
     height: u32,
@@ -174,17 +245,17 @@ fn paint_line(
     let cells = backdrop.line(py / height);
     for (x, pixel) in line.iter_mut().enumerate() {
         let px = x as f32 + 0.5;
-        let mut color = Backdrop::in_line(&cells, &columns[x]);
+        let mut color = Cells::in_line(&cells, &columns[x]);
         for pane in near.iter().filter(|p| px > p.x - reach && px < p.x + p.width + reach) {
             let (distance, out) = pane.edge(px, py);
             let covered = (0.5 - distance).clamp(0.0, 1.0);
             if covered < 1.0 {
                 let (far, _) = pane.edge(px, py - SHADOW_DROP * scale);
                 let fade = 1.0 - (far / (SHADOW_SIZE * scale)).clamp(0.0, 1.0);
-                color = color.map(|c| c * (1.0 - SHADOW * fade * fade));
+                color = color.map(|c| c * (1.0 - look.shadow * fade * fade));
             }
             if covered > 0.0 {
-                let glass = through_glass(backdrop, color, [px, py], [width, height], -distance / scale, out, scale);
+                let glass = through_glass(backdrop, look, color, [px, py], [width, height], -distance / scale, out, scale);
                 color = std::array::from_fn(|i| color[i] + (glass[i] - color[i]) * covered);
             }
         }
@@ -196,8 +267,10 @@ fn paint_line(
 }
 
 /// What is seen through a pane at this depth from its edge.
+#[allow(clippy::too_many_arguments)]
 fn through_glass(
-    backdrop: &Backdrop,
+    backdrop: &Cells,
+    look: &Look,
     straight: Color,
     at: [f32; 2],
     size: [f32; 2],
@@ -212,14 +285,14 @@ fn through_glass(
         let t = 1.0 - depth.max(0.0) / BEVEL;
         let bend = (1.0 - (1.0 - t * t).max(0.0).sqrt()) * BEND * scale;
         color = backdrop.at((at[0] - out[0] * bend) / size[0], (at[1] - out[1] * bend) / size[1]);
-        let facing = out[0] * LIGHT[0] + out[1] * LIGHT[1];
+        let facing = out[0] * LIGHT_FROM[0] + out[1] * LIGHT_FROM[1];
         // The far side catches the light too, but less.
         let lit = if facing > 0.0 { facing } else { -0.5 * facing };
         let rim = (1.0 - (depth - 0.6).abs() / 0.9).clamp(0.0, 1.0);
-        shine = rim * (0.07 + 0.26 * lit) + 0.05 * t * t * lit;
+        shine = rim * (look.rim[0] + look.rim[1] * lit) + 0.05 * t * t * lit;
     }
     color.map(|c| {
-        let tinted = c * 0.86 + 255.0 * 0.08;
+        let tinted = c * look.glass[0] + 255.0 * look.glass[1];
         tinted + (255.0 - tinted) * shine
     })
 }
@@ -276,9 +349,14 @@ mod tests {
     }
 
     #[test]
-    fn muted_text_is_readable_on_every_cover() {
-        // Theme.muted in widgets.slint is white at this strength.
-        const MUTED: f32 = 0.72;
+    fn small_text_is_readable_on_every_cover() {
+        // Theme.muted and Theme.selected in widgets.slint: color and strength.
+        // Pointing at a row changes it less than selecting it.
+        let dark = (false, ([255.0, 255.0, 255.0], 0.75), ([255.0, 255.0, 255.0], 0.12));
+        let light = (true, ([23.0, 21.0, 28.0], 0.78), ([23.0, 21.0, 28.0], 0.08));
+        let over = |back: Color, (color, strength): (Color, f32)| -> Color {
+            std::array::from_fn(|c| back[c] + (color[c] - back[c]) * strength)
+        };
         let covers: [fn(u32, u32) -> [u8; 3]; 6] = [
             |_, _| [255, 255, 255],
             |_, _| [255, 255, 0],
@@ -287,21 +365,33 @@ mod tests {
             |x, _| [(x * 4) as u8, 255, 0],
             |_, _| [0, 0, 0],
         ];
-        for (n, color) in covers.into_iter().enumerate() {
-            let picture = paint(&Backdrop::new(&cover(color)), 240, 160, 1.0, &[PANE]);
-            for (i, p) in picture.as_slice().iter().enumerate() {
-                let (x, y) = ((i % 240) as f32 + 0.5, (i / 240) as f32 + 0.5);
-                // Text never touches the lit rim itself.
-                if PANE.edge(x, y).0.abs() < 6.0 {
-                    continue;
+        let mut backdrops: Vec<_> = covers.into_iter().map(|c| Backdrop::new(&cover(c))).collect();
+        backdrops.push(Backdrop::default());
+        for (is_light, muted, selected) in [dark, light] {
+            for (n, backdrop) in backdrops.iter().enumerate() {
+                let picture = paint(backdrop, is_light, 240, 160, 1.0, &[PANE]);
+                for (i, p) in picture.as_slice().iter().enumerate() {
+                    let (x, y) = ((i % 240) as f32 + 0.5, (i / 240) as f32 + 0.5);
+                    // Text never touches the lit rim itself.
+                    if PANE.edge(x, y).0.abs() < 6.0 {
+                        continue;
+                    }
+                    let plain = [p.r, p.g, p.b].map(f32::from);
+                    for back in [plain, over(plain, selected)] {
+                        let (a, b) = (luminance(over(back, muted)), luminance(back));
+                        let contrast = (a.max(b) + 0.05) / (a.min(b) + 0.05);
+                        assert!(contrast >= 4.5, "light {is_light}, cover {n} at {x},{y}: {back:?} gives {contrast}");
+                    }
                 }
-                // Pointing at a row lightens what is behind it (Theme.hover).
-                let back = [p.r, p.g, p.b].map(|c| c as f32 + (255.0 - c as f32) * 0.08);
-                let text = back.map(|c| c + (255.0 - c) * MUTED);
-                let contrast = (luminance(text) + 0.05) / (luminance(back) + 0.05);
-                assert!(contrast >= 4.5, "cover {n} at {x},{y}: {back:?} gives {contrast}");
             }
         }
+    }
+    #[test]
+    fn light_theme_has_no_gray_patches_on_colorful_covers() {
+        // Half black, half red: both halves have to become a kind of pink.
+        let backdrop = Backdrop::new(&cover(|x, _| if x < 30 { [0, 0, 0] } else { [200, 20, 20] }));
+        let picture = paint(&backdrop, true, 240, 160, 1.0, &[]);
+        assert!(picture.as_slice().iter().all(|p| p.r as i32 - p.g as i32 > 30));
     }
 
     #[test]
@@ -315,7 +405,8 @@ mod tests {
 
     #[test]
     fn glass_bends_the_backdrop_at_its_edge() {
-        let picture = |panes: &[Pane]| paint(&Backdrop::new(&cover(|x, _| [(x * 4) as u8; 3])), 240, 160, 1.0, panes);
+        let steep = Backdrop::new(&cover(|x, _| [if x < 8 { 0 } else { 255 }; 3]));
+        let picture = |panes: &[Pane]| paint(&steep, false, 240, 160, 1.0, panes);
         let (plain, glass) = (picture(&[]), picture(&[PANE]));
         let step = |p: &SharedPixelBuffer<Rgb8Pixel>, a: usize, b: usize| {
             p.as_slice()[80 * 240 + b].r as i32 - p.as_slice()[80 * 240 + a].r as i32
@@ -329,17 +420,17 @@ mod tests {
     fn odd_sizes_do_not_break_it() {
         let backdrop = Backdrop::default();
         for (width, height) in [(0, 0), (1, 1), (3, 700), (700, 3)] {
-            let picture = paint(&backdrop, width, height, 1.5, &[PANE]);
+            let picture = paint(&backdrop, true, width, height, 1.5, &[PANE]);
             assert_eq!((picture.width(), picture.height()), (width, height));
             fade(&picture, PANE);
         }
-        assert_eq!(Backdrop::new(&SharedPixelBuffer::new(0, 0)).cells.len(), GRID * GRID);
+        assert!(Backdrop::new(&SharedPixelBuffer::new(0, 0)).cover.is_empty());
         Backdrop::new(&SharedPixelBuffer::new(3, 2));
     }
 
     #[test]
     fn fades_from_clear_to_solid() {
-        let picture = paint(&Backdrop::default(), 240, 160, 1.0, &[]);
+        let picture = paint(&Backdrop::default(), false, 240, 160, 1.0, &[]);
         let piece = fade(&picture, Pane { x: 10.0, y: 100.0, width: 50.0, height: 20.0, radius: 0.0 });
         assert_eq!((piece.width(), piece.height()), (50, 20));
         assert!(piece.as_slice()[0].a < 20);

@@ -1,5 +1,6 @@
-import { ListView } from "std-widgets.slint";
+import { ListView, Palette } from "std-widgets.slint";
 import { Bar, Cover, Field, IconButton, Row, TextButton, Theme } from "widgets.slint";
+export { Theme }
 
 // A place in the window; the radius is for its corners.
 export struct Pane {
@@ -338,6 +339,11 @@ export component MainWindow inherits Window {
     out property <Pane> songs-end: { x: root.songs-left, y: root.lists-bottom - 32px, width: root.width - root.songs-left - root.gap, height: 32px };
     out property <Pane> playlists-end: { x: root.gap + 8px, y: root.lists-bottom - 40px, width: root.side-width - 16px, height: 32px };
     callback repaint();
+    callback toggle-theme();
+    // Scroll bars and tooltips take their colors from the system style.
+    property <bool> light: Theme.light;
+    init => { Palette.color-scheme = root.light ? ColorScheme.light : ColorScheme.dark; }
+    changed light => { Palette.color-scheme = root.light ? ColorScheme.light : ColorScheme.dark; }
     property <length> seen-width: self.width;
     property <length> seen-height: self.height;
     property <Page> seen-page: root.page;
@@ -469,7 +475,10 @@ export component MainWindow inherits Window {
                     width: root.side-width;
                     padding: 8px;
                     spacing: 6px;
+                    HorizontalLayout {
+                    spacing: 4px;
                     search-box := Field {
+                        horizontal-stretch: 1;
                         placeholder: "Search songs";
                         icon: "\u{e721}";
                         edited(text) => {
@@ -486,6 +495,13 @@ export component MainWindow inherits Window {
                             search-delay.stop();
                             if (text != "") { root.search(text, true); keys.focus(); }
                         }
+                    }
+                    IconButton {
+                        size: 36px;
+                        icon: Theme.light ? "\u{e708}" : "\u{e706}";
+                        label: Theme.light ? "Dark theme" : "Light theme";
+                        clicked => { root.toggle-theme(); }
+                    }
                     }
                     Row {
                         height: 48px;

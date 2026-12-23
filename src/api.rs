@@ -2,8 +2,10 @@
 
 use crate::auth::{self, AuthError, Tokens};
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+use std::sync::{mpsc, Mutex};
 use std::time::{Duration, Instant};
 
 const API: &str = "https://api.spotify.com/v1/";
@@ -12,6 +14,9 @@ const LONGEST_WAIT: u64 = 15;
 /// Spotify allows ten search results per request for personal apps.
 const SEARCH_PAGE: usize = 10;
 const SEARCH_PAGES: usize = 3;
+const LIST_PAGE: usize = 50;
+/// Pages of a long list that are asked for at the same time.
+const PARALLEL: usize = 4;
 /// Smallest widths that still look sharp in a list and above a list.
 const SMALL_COVER: u64 = 60;
 const LARGE_COVER: u64 = 200;
@@ -216,17 +221,18 @@ impl Api {
             Some(id) => format!("{API}playlists/{id}/items"),
             None => format!("{API}me/tracks"),
         };
-        let mut start = 0;
-        let mut page = self.call(&url, &[("limit", "50")], None)?;
-        loop {
-            let items = page["items"].as_array().map(Vec::as_slice).unwrap_or_default();
-            if !on_page(parse_items(items, start)) {
-                return Ok(());
-            }
-            start += items.len();
-            let Some(next) = page["next"].as_str().map(str::to_owned) else { return Ok(()) };
-            page = self.call(&next, &[], None)?;
+        let limit = LIST_PAGE.to_string();
+        let load = |page: usize| {
+            let start = page * LIST_PAGE;
+            let reply = self.call(&url, &[("limit", &limit), ("offset", &start.to_string())], None)?;
+            let items = reply["items"].as_array().map(Vec::as_slice).unwrap_or_default();
+            Ok((parse_items(items, start), reply["total"].as_u64().unwrap_or(0) as usize))
+        };
+        let (first, total) = load(0)?;
+        if !on_page(first) {
+            return Ok(());
         }
+        in_order(1..total.div_ceil(LIST_PAGE), |page| load(page).map(|(tracks, _)| tracks), on_page)
     }
 
     /// Asks for more results only when `thorough`, to go easy on Spotify's
@@ -267,6 +273,46 @@ impl Api {
     pub fn play(&self, device: &str, start: &Start) -> Result<(), ApiError> {
         self.call(&format!("{API}me/player/play"), &[("device_id", device)], Some(&play_body(start))).map(drop)
     }
+}
+
+/// Loads several pages at once but hands them over in order. Stops at the first
+/// error or when `on_page` returns false.
+fn in_order<T: Send, E: Send>(
+    pages: std::ops::Range<usize>,
+    load: impl Fn(usize) -> Result<T, E> + Sync,
+    mut on_page: impl FnMut(T) -> bool,
+) -> Result<(), E> {
+    let upcoming = AtomicUsize::new(pages.start);
+    let stopped = AtomicBool::new(false);
+    let (sender, loaded) = mpsc::channel();
+    std::thread::scope(|scope| {
+        for _ in 0..PARALLEL.min(pages.len()) {
+            let (sender, load, upcoming, stopped, end) = (sender.clone(), &load, &upcoming, &stopped, pages.end);
+            scope.spawn(move || {
+                while !stopped.load(SeqCst) {
+                    let page = upcoming.fetch_add(1, SeqCst);
+                    if page >= end || sender.send((page, load(page))).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        drop(sender);
+        let mut early = BTreeMap::new();
+        let mut due = pages.start;
+        for (page, result) in loaded {
+            early.insert(page, result);
+            while let Some(result) = early.remove(&due) {
+                due += 1;
+                let result = result.map(&mut on_page);
+                if !matches!(result, Ok(true)) {
+                    stopped.store(true, SeqCst);
+                    return result.map(drop);
+                }
+            }
+        }
+        Ok(())
+    })
 }
 
 fn play_body(start: &Start) -> Value {
@@ -377,6 +423,29 @@ mod tests {
         let found: Vec<_> = tracks.iter().map(|t| (t.title.as_str(), t.position)).collect();
         assert_eq!(found, [("one", 50), ("two", 53)]);
         assert_eq!(tracks[0].artist, "A, B");
+    }
+
+    #[test]
+    fn pages_arrive_in_order() {
+        let slow_first = |page: usize| {
+            std::thread::sleep(Duration::from_millis(if page % 4 == 1 { 20 } else { 1 }));
+            if page == 30 { Err("broken") } else { Ok(page) }
+        };
+        let mut seen = Vec::new();
+        let result = in_order(1..20, slow_first, |page| {
+            seen.push(page);
+            true
+        });
+        assert_eq!(result, Ok(()));
+        assert!(seen.iter().copied().eq(1..20));
+
+        let mut count = 0;
+        assert_eq!(in_order(1..99, slow_first, |_| { count += 1; true }), Err("broken"));
+        assert_eq!(count, 29);
+        count = 0;
+        assert_eq!(in_order(1..99, slow_first, |_| { count += 1; count < 5 }), Ok(()));
+        assert_eq!(count, 5);
+        assert_eq!(in_order(1..0, slow_first, |_| panic!("no pages")), Ok(()));
     }
 
     #[test]

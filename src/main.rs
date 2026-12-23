@@ -11,7 +11,7 @@ mod soloist;
 use api::{Api, ApiError, Start, Track};
 use covers::{Cache, Cover, Loader};
 use engine::{Engine, Notice, DEVICE_NAME};
-use slint::winit_030::WinitWindowAccessor;
+use slint::winit_030::{winit, WinitWindowAccessor};
 use slint::{CloseRequestResponse, ComponentHandle, Image, Model, ModelRc, SharedString, VecModel, Weak};
 use soloist::{now_ms, Command, Repeat, State};
 use std::cell::{Cell, RefCell};
@@ -48,6 +48,19 @@ fn main() -> Result<(), slint::PlatformError> {
     window.set_playlists(Rc::new(VecModel::<PlaylistEntry>::default()).into());
     window.set_songs(Rc::new(VecModel::<Song>::default()).into());
     show(&window, &State::default());
+    let theme_file = root.join("theme.txt");
+    window.global::<Theme>().set_light(std::fs::read_to_string(&theme_file).is_ok_and(|t| t.trim() == "light"));
+    window.on_toggle_theme({
+        let weak = window.as_weak();
+        move || {
+            let window = weak.unwrap();
+            let light = !window.global::<Theme>().get_light();
+            window.global::<Theme>().set_light(light);
+            paint_backdrop(&window, false);
+            match_title_bar(&window);
+            let _ = std::fs::write(&theme_file, if light { "light" } else { "dark" });
+        }
+    });
 
     let (commands, queue) = channel();
     let app = App {
@@ -90,6 +103,7 @@ fn main() -> Result<(), slint::PlatformError> {
     }
     window.show()?;
     paint_backdrop(&window, false);
+    match_title_bar(&window);
     if tray.show().is_err() {
         // Nothing would be left on screen, so closing the window ends Pebble.
         window.window().on_close_requested(|| {
@@ -474,8 +488,9 @@ impl App {
         });
     }
 
-    fn play_now(&self, ticket: u64, start: &Start, shuffle: bool) -> Result<(), ApiError> {
-        // Spotify only accepts songs for a device that has been woken up.
+    /// Spotify ignores songs and Play for a device that has not been woken up.
+    /// Waits, so it must not run on the window's thread.
+    fn wake_player(&self) {
         if !self.state.lock().unwrap().active {
             let _ = self.commands.send(Command::Activate);
             let deadline = Instant::now() + ACTIVATE_LIMIT;
@@ -483,6 +498,10 @@ impl App {
                 std::thread::sleep(Duration::from_millis(100));
             }
         }
+    }
+
+    fn play_now(&self, ticket: u64, start: &Start, shuffle: bool) -> Result<(), ApiError> {
+        self.wake_player();
         let device = self
             .api
             .device_id(DEVICE_NAME)?
@@ -505,7 +524,17 @@ impl App {
                 let _ = app.commands.send(command);
             }
         };
-        window.on_toggle_play(on(|s| if s.playing { Command::Pause } else { Command::Play }));
+        let app = self.clone();
+        window.on_toggle_play(move || {
+            if app.state.lock().unwrap().playing {
+                let _ = app.commands.send(Command::Pause);
+                return;
+            }
+            app.background(|app| {
+                app.wake_player();
+                let _ = app.commands.send(Command::Play);
+            });
+        });
         window.on_next(on(|_| Command::Next));
         window.on_previous(on(|_| Command::Previous));
         window.on_toggle_shuffle(on(|s| Command::Shuffle(!s.shuffle)));
@@ -545,7 +574,14 @@ impl App {
         });
 
         let app = self.clone();
-        window.on_tick(move || show_position(&app.window.unwrap(), &app.state.lock().unwrap()));
+        window.on_tick(move || {
+            let window = app.window.unwrap();
+            show_position(&window, &app.state.lock().unwrap());
+            // The window was moved to a screen with another scaling.
+            if window.get_shown() && GALLERY.with_borrow(|g| g.scale) != window.window().scale_factor() {
+                paint_backdrop(&window, false);
+            }
+        });
     }
 
     fn connect_tray(&self, window: &MainWindow, tray: &Tray) {
@@ -582,10 +618,28 @@ fn reveal(window: MainWindow) {
     window.invoke_tick();
     window.invoke_view_changed();
     paint_backdrop(&window, false);
-    // The system window may only exist after this event has been handled.
-    slint::Timer::single_shot(Duration::from_millis(50), move || {
-        window.window().with_winit_window(|w| w.focus_window());
+    match_title_bar(&window);
+    with_system_window(&window, |w| w.focus_window());
+}
+
+/// Runs the action as soon as Windows has created the window, which happens
+/// some time after it is shown.
+fn with_system_window(window: &MainWindow, action: impl FnOnce(&winit::window::Window) + 'static) {
+    let window = window.clone_strong();
+    let _ = slint::spawn_local(async move {
+        if let Ok(system_window) = window.window().winit_window().await {
+            action(&system_window);
+        }
     });
+}
+
+/// Windows draws the title bar itself and has to be told the theme.
+fn match_title_bar(window: &MainWindow) {
+    let theme = match window.global::<Theme>().get_light() {
+        true => winit::window::Theme::Light,
+        false => winit::window::Theme::Dark,
+    };
+    with_system_window(window, move |w| w.set_theme(Some(theme)));
 }
 
 /// Covers and which rows hold them. Lives on the window's thread.
@@ -595,6 +649,11 @@ struct Gallery {
     songs: Range<usize>,
     playlists: Range<usize>,
     backdrop: glass::Backdrop,
+    /// Counts the painted backdrops, so an old timer never frees a new one.
+    painted: u64,
+    last_blend: Option<Instant>,
+    /// The screen scaling the backdrop was painted for.
+    scale: f32,
     /// The songs on screen belong to the previous list.
     outdated: bool,
 }
@@ -624,7 +683,8 @@ fn paint_backdrop(window: &MainWindow, blend: bool) {
         Page::Player => vec![place(window.get_sidebar()), place(window.get_bar())],
         _ => Vec::new(),
     };
-    let picture = GALLERY.with_borrow(|g| glass::paint(&g.backdrop, size.width, size.height, scale, &panes));
+    let light = window.global::<Theme>().get_light();
+    let picture = GALLERY.with_borrow(|g| glass::paint(&g.backdrop, light, size.width, size.height, scale, &panes));
     let end = |pane: Pane| Image::from_rgba8(glass::fade(&picture, place(pane)));
     let backdrop = Backdrop {
         songs_end: end(window.get_songs_end()),
@@ -632,24 +692,37 @@ fn paint_backdrop(window: &MainWindow, blend: bool) {
         picture: Image::from_rgb8(picture.clone()),
     };
     let second = window.get_second_in_front() != blend;
-    if second {
-        window.set_second_backdrop(backdrop);
-    } else {
+    // While an earlier blend still shows some of the other slot, both get the
+    // (shared) picture. Otherwise one is enough, and faster to draw.
+    let both = !blend && GALLERY.with_borrow(|g| g.last_blend.is_some_and(|start| start.elapsed() < BLEND_TIME));
+    if second || both {
+        window.set_second_backdrop(backdrop.clone());
+    }
+    if !second || both {
         window.set_first_backdrop(backdrop);
     }
     window.set_second_in_front(second);
-    if blend {
-        // Free the old picture once it is no longer seen.
-        let weak = window.as_weak();
-        slint::Timer::single_shot(BLEND_TIME, move || {
-            let Some(window) = weak.upgrade().filter(|w| w.get_second_in_front() == second) else { return };
-            if second {
-                window.set_first_backdrop(Backdrop::default());
-            } else {
-                window.set_second_backdrop(Backdrop::default());
-            }
-        });
-    }
+    let number = GALLERY.with_borrow_mut(|g| {
+        g.painted += 1;
+        if blend {
+            g.last_blend = Some(Instant::now());
+        }
+        g.scale = scale;
+        g.painted
+    });
+    // Empty the slot in the back once it is no longer seen.
+    let weak = window.as_weak();
+    slint::Timer::single_shot(BLEND_TIME, move || {
+        let Some(window) = weak.upgrade() else { return };
+        if GALLERY.with_borrow(|g| g.painted) != number {
+            return;
+        }
+        if second {
+            window.set_first_backdrop(Backdrop::default());
+        } else {
+            window.set_second_backdrop(Backdrop::default());
+        }
+    });
 }
 
 trait HasCover: Clone + 'static {

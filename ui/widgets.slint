@@ -1,18 +1,21 @@
-// Colors are only white and black at different strengths: the cover brings the
-// color. src/glass.rs keeps the background dark enough for them.
+// Mostly see-through colors, so the background painted by src/glass.rs shows
+// through. Its tests check that muted text stays readable: keep both in step.
 export global Theme {
-    out property <color> background: #1c1f27;
-    out property <color> text: #ffffff;
-    out property <color> muted: #ffffffb8;
-    out property <color> hover: #ffffff14;
-    out property <color> selected: #ffffff24;
-    out property <color> track: #ffffff38;
-    out property <color> well: #00000038;
-    out property <color> ink: #15171c;
-    out property <color> warning: #ffd08a;
+    in-out property <bool> light;
+    out property <color> background: root.light ? #dcdae2 : #1f1d26;
+    out property <color> text: root.light ? #17151c : #ffffff;
+    out property <color> muted: root.light ? #17151cc7 : #ffffffbf;
+    out property <color> hover: root.light ? #17151c0d : #ffffff12;
+    out property <color> selected: root.light ? #17151c14 : #ffffff1f;
+    out property <color> track: root.light ? #17151c33 : #ffffff38;
+    out property <color> well: root.light ? #ffffff80 : #00000038;
+    // The main buttons, and what is written on them.
+    out property <color> solid: root.light ? #1f1d26 : #ffffffeb;
+    out property <color> solid-hover: root.light ? #3a3744 : #ffffff;
+    out property <color> on-solid: root.light ? #ffffff : #17151c;
+    out property <color> warning: root.light ? #84320a : #ffd08a;
     out property <string> icons: "Segoe Fluent Icons";
 }
-
 export component IconButton inherits Rectangle {
     in property <string> icon;
     in property <string> label;
@@ -30,14 +33,14 @@ export component IconButton inherits Rectangle {
     width: root.size;
     height: root.size;
     border-radius: root.size / 2;
-    background: root.primary ? (touch.has-hover ? Theme.text : #ffffffe6) : (touch.has-hover && root.enabled ? Theme.selected : transparent);
+    background: root.primary ? (touch.has-hover ? Theme.solid-hover : Theme.solid) : (touch.has-hover && root.enabled ? Theme.selected : transparent);
     opacity: root.enabled ? 1 : 0.4;
 
     Text {
         text: root.icon;
         font-family: Theme.icons;
         font-size: root.primary ? 17px : 15px;
-        color: root.primary ? Theme.ink : (root.active || touch.has-hover ? Theme.text : Theme.muted);
+        color: root.primary ? Theme.on-solid : (root.active || touch.has-hover ? Theme.text : Theme.muted);
         horizontal-alignment: center;
         vertical-alignment: center;
         width: 100%;
@@ -74,7 +77,7 @@ export component TextButton inherits Rectangle {
 
     height: 34px;
     border-radius: 17px;
-    background: root.primary ? (touch.has-hover && root.enabled ? Theme.text : #ffffffe6) : (touch.has-hover && root.enabled ? Theme.track : Theme.selected);
+    background: root.primary ? (touch.has-hover && root.enabled ? Theme.solid-hover : Theme.solid) : (touch.has-hover && root.enabled ? Theme.track : Theme.selected);
     opacity: root.enabled ? 1 : 0.4;
 
     HorizontalLayout {
@@ -86,14 +89,14 @@ export component TextButton inherits Rectangle {
             text: root.icon;
             font-family: Theme.icons;
             font-size: 13px;
-            color: root.primary ? Theme.ink : Theme.text;
+            color: root.primary ? Theme.on-solid : Theme.text;
             vertical-alignment: center;
         }
         Text {
             text: root.text;
             font-size: 14px;
             font-weight: 600;
-            color: root.primary ? Theme.ink : Theme.text;
+            color: root.primary ? Theme.on-solid : Theme.text;
             vertical-alignment: center;
         }
     }
@@ -126,7 +129,7 @@ export component Field inherits Rectangle {
     border-radius: 14px;
     background: Theme.well;
     border-width: 1px;
-    border-color: input.has-focus ? #ffffff80 : transparent;
+    border-color: input.has-focus ? Theme.muted : transparent;
     opacity: root.enabled ? 1 : 0.5;
 
     TouchArea {
@@ -170,7 +173,7 @@ export component Field inherits Rectangle {
                 enabled: root.enabled;
                 font-size: 14px;
                 color: Theme.text;
-                selection-background-color: #ffffff60;
+                selection-background-color: Theme.track;
                 selection-foreground-color: Theme.text;
                 vertical-alignment: center;
                 cursor-position-changed(position) => { self.cursor-x = position.x; }
@@ -287,7 +290,7 @@ export component Cover inherits Rectangle {
             text: root.badge;
             font-family: Theme.icons;
             font-size: root.width * 0.4;
-            color: Theme.text;
+            color: white;
             horizontal-alignment: center;
             vertical-alignment: center;
             width: 100%;
