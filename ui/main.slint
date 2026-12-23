@@ -1,0 +1,243 @@
+global Theme {
+    out property <color> background: #15171c;
+    out property <color> surface: #20242c;
+    out property <color> track: #343a46;
+    out property <color> text: #eef0f4;
+    out property <color> muted: #959cab;
+    out property <color> accent: #f2a65a;
+}
+
+component IconButton inherits Rectangle {
+    in property <string> icon;
+    in property <string> label;
+    in property <bool> active;
+    in property <bool> enabled: true;
+    in property <bool> primary;
+    in property <length> size: 36px;
+    callback clicked();
+
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if (root.enabled) { root.clicked(); } }
+
+    width: root.size;
+    height: root.size;
+    border-radius: root.size / 2;
+    background: root.primary ? Theme.accent : (touch.has-hover && root.enabled ? Theme.surface : transparent);
+    opacity: root.enabled ? 1 : 0.4;
+
+    Text {
+        text: root.icon;
+        font-family: "Segoe Fluent Icons";
+        font-size: root.primary ? 18px : 15px;
+        color: root.primary ? Theme.background : (root.active ? Theme.accent : Theme.text);
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        width: 100%;
+        height: 100%;
+    }
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+component Bar inherits Rectangle {
+    in property <float> value;
+    in property <string> label;
+    in property <bool> enabled: true;
+    callback released(float);
+
+    property <float> pointer: clamp(touch.mouse-x / root.width, 0, 1);
+    property <float> shown: touch.pressed ? root.pointer : clamp(root.value, 0, 1);
+
+    accessible-role: slider;
+    accessible-label: root.label;
+    accessible-value: round(root.shown * 100);
+    accessible-value-minimum: 0;
+    accessible-value-maximum: 100;
+    accessible-value-step: 5;
+    accessible-enabled: root.enabled;
+    accessible-action-set-value(v) => {
+        if (root.enabled && v.is-float()) { root.released(clamp(v.to-float() / 100, 0, 1)); }
+    }
+    accessible-action-increment => { if (root.enabled) { root.released(min(root.value + 0.05, 1)); } }
+    accessible-action-decrement => { if (root.enabled) { root.released(max(root.value - 0.05, 0)); } }
+
+    height: 20px;
+
+    Rectangle {
+        y: (parent.height - self.height) / 2;
+        height: 4px;
+        border-radius: 2px;
+        background: Theme.track;
+    }
+    Rectangle {
+        x: 0;
+        y: (parent.height - self.height) / 2;
+        width: parent.width * root.shown;
+        height: 4px;
+        border-radius: 2px;
+        background: touch.has-hover || touch.pressed ? Theme.accent : Theme.text;
+    }
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: MouseCursor.pointer;
+        pointer-event(event) => {
+            if (event.kind == PointerEventKind.up && event.button == PointerEventButton.left) {
+                root.released(root.pointer);
+            }
+        }
+    }
+}
+
+export component MainWindow inherits Window {
+    in property <bool> ready;
+    in property <string> notice;
+    in property <string> track-title;
+    in property <string> artist;
+    in property <image> cover;
+    in property <bool> has-cover;
+    in property <bool> playing;
+    in property <bool> shuffle;
+    // 0 = off, 1 = context, 2 = track
+    in property <int> repeat;
+    in property <float> progress;
+    in property <string> elapsed: "0:00";
+    in property <string> total: "0:00";
+    in property <float> volume;
+
+    callback toggle-play();
+    callback next();
+    callback previous();
+    callback toggle-shuffle();
+    callback cycle-repeat();
+    callback seek(float);
+    callback change-volume(float);
+    callback tick();
+
+    title: root.playing && root.track-title != "" ? root.track-title + " - Pebble" : "Pebble";
+    background: Theme.background;
+    default-font-family: "Segoe UI";
+    preferred-width: 440px;
+    preferred-height: 220px;
+    min-width: 380px;
+    min-height: 220px;
+
+    Timer {
+        interval: 500ms;
+        running: root.playing;
+        triggered => { root.tick(); }
+    }
+
+    keys := FocusScope {
+        key-pressed(event) => {
+            if (!root.ready) { return reject; }
+            if (event.text == " ") { root.toggle-play(); return accept; }
+            if (event.text == Key.RightArrow && event.modifiers.control) { root.next(); return accept; }
+            if (event.text == Key.LeftArrow && event.modifiers.control) { root.previous(); return accept; }
+            return reject;
+        }
+
+        VerticalLayout {
+            padding: 16px;
+            spacing: 10px;
+
+            HorizontalLayout {
+                spacing: 14px;
+                Rectangle {
+                    width: 84px;
+                    height: 84px;
+                    background: Theme.surface;
+                    if !root.has-cover: Text {
+                        text: "\u{e8d6}";
+                        font-family: "Segoe Fluent Icons";
+                        font-size: 28px;
+                        color: Theme.muted;
+                    }
+                    if root.has-cover: Image {
+                        source: root.cover;
+                        width: 100%;
+                        height: 100%;
+                        image-fit: ImageFit.cover;
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    spacing: 4px;
+                    Text {
+                        text: root.track-title != "" ? root.track-title : "Nothing playing";
+                        font-size: 18px;
+                        font-weight: 600;
+                        color: Theme.text;
+                        overflow: elide;
+                    }
+                    Text {
+                        text: root.notice != "" ? root.notice : root.artist;
+                        font-size: 13px;
+                        color: root.notice != "" ? Theme.accent : Theme.muted;
+                        overflow: elide;
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 10px;
+                Text { text: root.elapsed; color: Theme.muted; font-size: 12px; width: 38px; vertical-alignment: center; }
+                Bar {
+                    label: "Position";
+                    horizontal-stretch: 1;
+                    enabled: root.ready;
+                    value: root.progress;
+                    released(v) => { root.seek(v); }
+                }
+                Text { text: root.total; color: Theme.muted; font-size: 12px; width: 38px; horizontal-alignment: right; vertical-alignment: center; }
+            }
+
+            HorizontalLayout {
+                spacing: 4px;
+                IconButton { icon: "\u{e8b1}"; label: "Shuffle"; active: root.shuffle; enabled: root.ready; clicked => { root.toggle-shuffle(); } }
+                IconButton { icon: "\u{e892}"; label: "Previous"; enabled: root.ready; clicked => { root.previous(); } }
+                IconButton {
+                    icon: root.playing ? "\u{e769}" : "\u{e768}";
+                    label: root.playing ? "Pause" : "Play";
+                    primary: true;
+                    enabled: root.ready;
+                    clicked => { root.toggle-play(); }
+                }
+                IconButton { icon: "\u{e893}"; label: "Next"; enabled: root.ready; clicked => { root.next(); } }
+                IconButton {
+                    icon: root.repeat == 2 ? "\u{e8ed}" : "\u{e8ee}";
+                    label: "Repeat";
+                    active: root.repeat != 0;
+                    enabled: root.ready;
+                    clicked => { root.cycle-repeat(); }
+                }
+                Rectangle { horizontal-stretch: 1; }
+                Text {
+                    text: "\u{e767}";
+                    font-family: "Segoe Fluent Icons";
+                    font-size: 15px;
+                    color: Theme.muted;
+                    vertical-alignment: center;
+                }
+                VerticalLayout {
+                    alignment: center;
+                    Bar {
+                        label: "Volume";
+                        width: 96px;
+                        enabled: root.ready;
+                        value: root.volume;
+                        released(v) => { root.change-volume(v); }
+                    }
+                }
+            }
+        }
+    }
+
+    init => { keys.focus(); }
+}

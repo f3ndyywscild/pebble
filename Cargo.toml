@@ -1,0 +1,24 @@
+[package]
+name = "pebble"
+version = "0.1.0"
+edition = "2021"
+build = "build.rs"
+publish = false
+
+[dependencies]
+# Software renderer only: no GPU context, which keeps memory low.
+slint = { version = "1.19", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-software", "accessibility"] }
+tungstenite = { version = "0.28", default-features = false, features = ["handshake"] }
+serde_json = "1"
+ureq = "3"
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
+
+[build-dependencies]
+slint-build = "1.19"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
