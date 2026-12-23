@@ -1,6 +1,6 @@
 [package]
 name = "pebble"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 build = "build.rs"
 publish = false
@@ -12,6 +12,13 @@ tungstenite = { version = "0.28", default-features = false, features = ["handsha
 serde_json = "1"
 ureq = "3"
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
+keyring = { version = "3", default-features = false, features = ["windows-native"] }
+sha2 = "0.10"
+base64 = "0.22"
+getrandom = "0.3"
+open = "5"
+win32job = "2"
+zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [build-dependencies]
 slint-build = "1.19"

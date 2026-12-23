@@ -9,8 +9,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tungstenite::protocol::Role;
 use tungstenite::{Message, WebSocket};
 
-const RECONNECT_DELAY: Duration = Duration::from_secs(2);
-const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(10);
+const RECONNECT_DELAY: Duration = Duration::from_millis(500);
+const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(5);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -26,6 +26,9 @@ pub enum Repeat {
 pub struct State {
     pub connected: bool,
     pub logged_in: bool,
+    /// Soloist is the device Spotify currently plays on.
+    pub active: bool,
+    pub uri: String,
     pub playing: bool,
     pub title: String,
     pub artist: String,
@@ -46,14 +49,17 @@ impl State {
         match event["type"].as_str().unwrap_or_default() {
             "auth_state" => {
                 self.logged_in = event["logged_in"].as_bool().unwrap_or(false);
+                self.set_active(&event["is_active"]);
             }
             "playback_state" => {
+                self.set_active(&event["is_active"]);
                 self.set_status(&event["status"]);
                 self.set_item(&event["item"]);
                 self.set_position(&event["position"]);
                 self.set_volume(&event["volume"]);
                 self.set_options(&event["options"]);
             }
+            "device_changed" => self.set_active(&event["is_active"]),
             "track_changed" => self.set_item(&event["item"]),
             "playback_changed" => self.set_status(&event["status"]),
             "volume_changed" => self.set_volume(&event["volume"]),
@@ -73,6 +79,12 @@ impl State {
         }
     }
 
+    fn set_active(&mut self, active: &Value) {
+        if let Some(active) = active.as_bool() {
+            self.active = active;
+        }
+    }
+
     fn set_status(&mut self, status: &Value) {
         if let Some(status) = status.as_str() {
             self.playing = matches!(status, "playing" | "buffering");
@@ -83,6 +95,7 @@ impl State {
         if !item.is_object() {
             return;
         }
+        self.uri = item["uri"].as_str().unwrap_or_default().to_owned();
         let info = &item["decorations"];
         self.title = info["identity"]["name"].as_str().unwrap_or_default().to_owned();
         self.artist = info["creators"]
@@ -138,6 +151,7 @@ fn pick_cover(covers: &Value) -> String {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Command {
+    Activate,
     Play,
     Pause,
     Next,
@@ -153,6 +167,7 @@ impl Command {
         let simple = |name: &str| vec![json!({"type": "command", "command": name})];
         let toggle = |name: &str, on: bool| json!({"type": "command", "command": name, "enabled": on});
         match self {
+            Command::Activate => simple("activate"),
             Command::Play => simple("play"),
             Command::Pause => simple("pause"),
             Command::Next => simple("skip_next"),
@@ -177,7 +192,8 @@ impl Command {
 type Writer = Arc<Mutex<Option<WebSocket<TcpStream>>>>;
 
 /// Runs the connection on background threads and reports every new state.
-pub fn start(commands: Receiver<Command>, on_state: impl Fn(State) + Send + 'static) {
+/// `data_dir` is where Soloist publishes its address.
+pub fn start(data_dir: PathBuf, commands: Receiver<Command>, on_state: impl Fn(State) + Send + 'static) {
     let writer: Writer = Arc::default();
 
     let command_writer = writer.clone();
@@ -200,7 +216,7 @@ pub fn start(commands: Receiver<Command>, on_state: impl Fn(State) + Send + 'sta
     std::thread::spawn(move || {
         let mut delay = RECONNECT_DELAY;
         loop {
-            let Some(mut socket) = connect() else {
+            let Some(mut socket) = connect(&data_dir) else {
                 std::thread::sleep(delay);
                 delay = (delay * 2).min(MAX_RECONNECT_DELAY);
                 continue;
@@ -232,37 +248,23 @@ pub fn start(commands: Receiver<Command>, on_state: impl Fn(State) + Send + 'sta
     });
 }
 
-fn connect() -> Option<WebSocket<TcpStream>> {
-    data_dirs().iter().filter_map(|dir| read_endpoint(dir)).find_map(|address| {
-        let stream = TcpStream::connect_timeout(&address, HANDSHAKE_TIMEOUT).ok()?;
-        stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT)).ok()?;
-        stream.set_nodelay(true).ok()?;
-        let (socket, _) = tungstenite::client(format!("ws://{address}/"), stream).ok()?;
-        // Reads wait forever because a paused player sends nothing. Writes must
-        // not: a frozen Soloist would otherwise block every later command.
-        socket.get_ref().set_read_timeout(None).ok()?;
-        socket.get_ref().set_write_timeout(Some(WRITE_TIMEOUT)).ok()?;
-        Some(socket)
-    })
+fn connect(data_dir: &Path) -> Option<WebSocket<TcpStream>> {
+    let address = read_endpoint(data_dir)?;
+    let stream = TcpStream::connect_timeout(&address, HANDSHAKE_TIMEOUT).ok()?;
+    stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT)).ok()?;
+    stream.set_nodelay(true).ok()?;
+    let (socket, _) = tungstenite::client(format!("ws://{address}/"), stream).ok()?;
+    // Reads wait forever because a paused player sends nothing. Writes must
+    // not: a frozen Soloist would otherwise block every later command.
+    socket.get_ref().set_read_timeout(None).ok()?;
+    socket.get_ref().set_write_timeout(Some(WRITE_TIMEOUT)).ok()?;
+    Some(socket)
 }
-
 /// Soloist publishes its address in `ws.addr` and `ws.port` while it runs.
 fn read_endpoint(dir: &Path) -> Option<SocketAddr> {
     let port: u16 = std::fs::read_to_string(dir.join("ws.port")).ok()?.trim().parse().ok()?;
     let ip: IpAddr = std::fs::read_to_string(dir.join("ws.addr")).ok()?.trim().parse().ok()?;
     ip.is_loopback().then(|| SocketAddr::new(ip, port))
-}
-
-/// Our own Soloist folder first, then the ones managed by Spotifast.
-fn data_dirs() -> Vec<PathBuf> {
-    let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) else {
-        return Vec::new();
-    };
-    let mut dirs = vec![local.join(r"soloist\data")];
-    if let Ok(accounts) = std::fs::read_dir(local.join(r"paolino\spotifast\data\soloist\accounts")) {
-        dirs.extend(accounts.flatten().map(|entry| entry.path()));
-    }
-    dirs
 }
 
 pub fn now_ms() -> u64 {
@@ -341,16 +343,14 @@ mod tests {
         const LIMIT: Duration = Duration::from_secs(10);
 
         let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let root = std::env::temp_dir().join(format!("pebble-test-{}", std::process::id()));
-        let data = root.join(r"soloist\data");
+        let data = std::env::temp_dir().join(format!("pebble-test-{}", std::process::id()));
         std::fs::create_dir_all(&data).unwrap();
         std::fs::write(data.join("ws.addr"), "127.0.0.1").unwrap();
         std::fs::write(data.join("ws.port"), server.local_addr().unwrap().port().to_string()).unwrap();
-        std::env::set_var("LOCALAPPDATA", &root);
 
         let (commands, queue) = channel();
         let (states, seen) = channel();
-        start(queue, move |state| {
+        start(data.clone(), queue, move |state| {
             let _ = states.send(state);
         });
         let wait_for = |check: fn(&State) -> bool| {
@@ -373,7 +373,7 @@ mod tests {
         wait_for(|s| !s.connected);
         let _client = accept();
         wait_for(|s| s.connected && s.logged_in);
-        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&data);
     }
 
     #[test]
