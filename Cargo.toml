@@ -1,6 +1,6 @@
 [package]
 name = "pebble"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 build = "build.rs"
 publish = false
@@ -25,7 +25,8 @@ slint-build = "1.19"
 winresource = "0.1"
 
 [profile.release]
-opt-level = "s"
+# Painting the glass while the window is resized needs speed more than size.
+opt-level = 3
 lto = true
 codegen-units = 1
 strip = true

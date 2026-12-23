@@ -1,5 +1,21 @@
-import { LineEdit, ListView } from "std-widgets.slint";
-import { Bar, Cover, IconButton, Row, TextButton, Theme } from "widgets.slint";
+import { ListView } from "std-widgets.slint";
+import { Bar, Cover, Field, IconButton, Row, TextButton, Theme } from "widgets.slint";
+
+// A place in the window; the radius is for its corners.
+export struct Pane {
+    x: length,
+    y: length,
+    width: length,
+    height: length,
+    radius: length,
+}
+
+// The painted background, and the pieces of it that fade out the ends of lists.
+export struct Backdrop {
+    picture: image,
+    songs-end: image,
+    playlists-end: image,
+}
 
 export struct Song {
     title: string,
@@ -28,7 +44,8 @@ export enum ListKind { liked, playlist, search }
 export enum Link { dashboard, soloist-key, current-song }
 
 component Heading inherits Text {
-    font-size: 22px;
+    font-family: "Segoe UI Variable Display";
+    font-size: 24px;
     font-weight: 600;
     color: Theme.text;
     wrap: word-wrap;
@@ -38,6 +55,15 @@ component Body inherits Text {
     font-size: 14px;
     color: Theme.muted;
     wrap: word-wrap;
+}
+
+// Two pictures on top of each other; the amount says how much of the second shows.
+component Blend inherits Rectangle {
+    in property <image> first;
+    in property <image> second;
+    in property <float> amount;
+    Image { source: root.first; width: 100%; height: 100%; image-fit: ImageFit.fill; }
+    Image { source: root.second; width: 100%; height: 100%; image-fit: ImageFit.fill; opacity: root.amount; }
 }
 
 component Setup inherits Rectangle {
@@ -60,15 +86,14 @@ component Setup inherits Rectangle {
 
                 Body {
                     text: root.page == Page.sign-in ? "Step 1 of 3" : root.page == Page.key ? "Step 2 of 3" : "Step 3 of 3";
-                    color: Theme.accent;
                 }
 
                 if root.page == Page.sign-in: VerticalLayout {
                     spacing: 12px;
                     Heading { text: "Sign in to Spotify"; }
                     Body { text: "Paste the Client ID of your app from the Spotify dashboard. Its redirect address must be http://127.0.0.1:8990/login"; }
-                    client-id := LineEdit {
-                        placeholder-text: "Client ID";
+                    client-id := Field {
+                        placeholder: "Client ID";
                         text: root.saved-client-id;
                         accepted(text) => { root.sign-in(text); }
                     }
@@ -88,8 +113,8 @@ component Setup inherits Rectangle {
                     spacing: 12px;
                     Heading { text: "Add your Soloist key"; }
                     Body { text: "Soloist is Spotify's own light player. Pebble downloads it from Spotify and passes your key to it. This needs Premium."; }
-                    key := LineEdit {
-                        placeholder-text: "Soloist key";
+                    key := Field {
+                        placeholder: "Soloist key";
                         input-type: password;
                         enabled: !root.busy;
                         accepted(text) => { root.install(text); }
@@ -121,7 +146,7 @@ component Setup inherits Rectangle {
 
                 if root.message != "": Body {
                     text: root.message;
-                    color: Theme.accent;
+                    color: Theme.warning;
                 }
             }
         }
@@ -153,12 +178,9 @@ component PlayerBar inherits Rectangle {
     callback change-volume(float);
     callback toggle-mute();
 
-    height: 84px;
-    background: Theme.surface;
-
     HorizontalLayout {
-        padding: 12px;
-        padding-right: 16px;
+        padding: 10px;
+        padding-right: 18px;
         spacing: 16px;
 
         HorizontalLayout {
@@ -167,6 +189,7 @@ component PlayerBar inherits Rectangle {
             Cover {
                 width: 60px;
                 height: 60px;
+                border-radius: 12px;
                 source: root.cover;
                 loaded: root.has-cover;
                 accessible-role: button;
@@ -192,7 +215,7 @@ component PlayerBar inherits Rectangle {
                 Text {
                     text: root.notice != "" ? root.notice : root.track-title != "" ? root.artist : "Pick a song to start";
                     font-size: 12px;
-                    color: root.notice != "" ? Theme.accent : Theme.muted;
+                    color: root.notice != "" ? Theme.warning : Theme.muted;
                     overflow: elide;
                 }
             }
@@ -295,8 +318,32 @@ export component MainWindow inherits Window {
     in property <string> client-id;
     // False while the window is hidden and only the tray icon is left.
     in property <bool> shown: true;
-    // A dark color that matches the current cover.
-    in property <color> tint: #1c1e24;
+
+    // The background is painted into the slot that is not on screen, then the
+    // two are blended by switching which one is in front.
+    in property <Backdrop> first-backdrop;
+    in property <Backdrop> second-backdrop;
+    in property <bool> second-in-front;
+    property <float> blend: root.second-in-front ? 1 : 0;
+    animate blend { duration: 500ms; easing: ease-in-out; }
+
+    // Where the glass and the ends of the lists are; src/glass.rs paints them.
+    property <length> gap: 10px;
+    property <length> bar-height: 80px;
+    property <length> side-width: 250px;
+    property <length> lists-bottom: root.height - root.bar-height - 2 * root.gap;
+    property <length> songs-left: root.gap + root.side-width + 14px;
+    out property <Pane> sidebar: { x: root.gap, y: root.gap, width: root.side-width, height: root.lists-bottom - root.gap, radius: 22px };
+    out property <Pane> bar: { x: root.gap, y: root.height - root.gap - root.bar-height, width: root.width - 2 * root.gap, height: root.bar-height, radius: 22px };
+    out property <Pane> songs-end: { x: root.songs-left, y: root.lists-bottom - 32px, width: root.width - root.songs-left - root.gap, height: 32px };
+    out property <Pane> playlists-end: { x: root.gap + 8px, y: root.lists-bottom - 40px, width: root.side-width - 16px, height: 32px };
+    callback repaint();
+    property <length> seen-width: self.width;
+    property <length> seen-height: self.height;
+    property <Page> seen-page: root.page;
+    changed seen-width => { root.repaint(); }
+    changed seen-height => { root.repaint(); }
+    changed seen-page => { root.repaint(); }
 
     in property <[PlaylistEntry]> playlists;
     in property <[Song]> songs;
@@ -356,13 +403,10 @@ export component MainWindow inherits Window {
     callback toggle-mute();
     callback tick();
 
-    property <color> glow: root.tint;
-    animate glow { duration: 400ms; easing: ease-out; }
-
     title: root.playing && root.track-title != "" ? root.track-title + " - Pebble" : "Pebble";
     icon: @image-url("../assets/pebble.png");
     background: Theme.background;
-    default-font-family: "Segoe UI";
+    default-font-family: "Segoe UI Variable Text";
     preferred-width: 940px;
     preferred-height: 620px;
     min-width: 760px;
@@ -372,6 +416,14 @@ export component MainWindow inherits Window {
         interval: 500ms;
         running: root.playing && root.shown;
         triggered => { root.tick(); }
+    }
+
+    Blend {
+        width: 100%;
+        height: 100%;
+        first: root.first-backdrop.picture;
+        second: root.second-backdrop.picture;
+        amount: root.blend;
     }
 
     if root.page != Page.player: Setup {
@@ -406,24 +458,20 @@ export component MainWindow inherits Window {
             }
         }
 
-        Rectangle {
-            y: 0;
-            height: min(300px, parent.height);
-            background: @linear-gradient(180deg, root.glow 0%, Theme.background 100%);
-        }
-
         VerticalLayout {
+            padding: root.gap;
+            spacing: root.gap;
             HorizontalLayout {
                 vertical-stretch: 1;
-                padding: 12px;
-                padding-bottom: 0px;
-                spacing: 20px;
+                spacing: 14px;
 
                 VerticalLayout {
-                    width: 230px;
-                    spacing: 8px;
-                    search-box := LineEdit {
-                        placeholder-text: "Search songs";
+                    width: root.side-width;
+                    padding: 8px;
+                    spacing: 6px;
+                    search-box := Field {
+                        placeholder: "Search songs";
+                        icon: "\u{e721}";
                         edited(text) => {
                             if (text == "") {
                                 search-delay.stop();
@@ -441,12 +489,9 @@ export component MainWindow inherits Window {
                     }
                     Row {
                         height: 48px;
-                        cover-size: 36px;
                         icon: "\u{eb52}";
-                        cover-plain: Theme.accent;
-                        icon-color: Theme.background;
                         title: "Liked songs";
-                        selected: root.list-kind == ListKind.liked;
+                        active: root.list-kind == ListKind.liked;
                         chosen => { search-box.text = ""; root.open-liked(); }
                     }
                     playlists-view := ListView {
@@ -463,12 +508,11 @@ export component MainWindow inherits Window {
                         changed count => { self.update(); }
                         for playlist[i] in root.playlists: Row {
                             height: 48px;
-                            cover-size: 36px;
                             icon: "\u{e90b}";
                             cover: playlist.cover;
                             has-cover: playlist.has-cover;
                             title: playlist.name;
-                            selected: root.list-kind == ListKind.playlist && playlist.uri == root.list-uri;
+                            active: root.list-kind == ListKind.playlist && playlist.uri == root.list-uri;
                             chosen => { search-box.text = ""; root.open-playlist(i); }
                         }
                     }
@@ -476,38 +520,39 @@ export component MainWindow inherits Window {
 
                 VerticalLayout {
                     horizontal-stretch: 1;
-                    spacing: 12px;
+                    padding-top: 8px;
+                    spacing: 14px;
                     HorizontalLayout {
                         height: root.list-kind == ListKind.search ? 44px : 104px;
-                        spacing: 16px;
+                        padding-left: 6px;
+                        spacing: 18px;
                         if root.list-kind != ListKind.search: Cover {
                             width: 104px;
                             height: 104px;
+                            border-radius: 14px;
                             source: root.list-cover;
                             loaded: root.list-kind == ListKind.playlist && root.has-list-cover;
                             icon: root.list-kind == ListKind.liked ? "\u{eb52}" : "\u{e90b}";
-                            plain: root.list-kind == ListKind.liked ? Theme.accent : Theme.track;
-                            icon-color: root.list-kind == ListKind.liked ? Theme.background : Theme.muted;
                         }
                         VerticalLayout {
                             horizontal-stretch: 1;
                             alignment: center;
-                            spacing: 2px;
                             Text {
                                 text: root.list-title;
-                                font-size: root.list-kind == ListKind.search ? 18px : 26px;
-                                font-weight: 700;
+                                font-family: "Segoe UI Variable Display";
+                                font-size: root.list-kind == ListKind.search ? 20px : 28px;
+                                font-weight: 600;
                                 color: Theme.text;
                                 overflow: elide;
                             }
                             Text {
                                 text: root.message != "" ? root.message : root.loading ? "Loading..." : root.songs.length == 1 ? "1 song" : root.songs.length + " songs";
                                 font-size: 13px;
-                                color: root.message != "" ? Theme.accent : Theme.muted;
+                                color: root.message != "" ? Theme.warning : Theme.muted;
                                 overflow: elide;
                             }
                             if root.list-kind != ListKind.search: HorizontalLayout {
-                                padding-top: 8px;
+                                padding-top: 10px;
                                 spacing: 8px;
                                 alignment: start;
                                 TextButton { text: "Play"; icon: "\u{f5b0}"; primary: true; enabled: root.ready && root.songs.length > 0; clicked => { root.play-all(false); } }
@@ -523,8 +568,8 @@ export component MainWindow inherits Window {
                     }
                     songs-view := ListView {
                         vertical-stretch: 1;
-                        property <int> first: floor(-self.content-y / 52px);
-                        property <int> count: ceil(self.visible-height / 52px) + 1;
+                        property <int> first: floor(-self.content-y / 56px);
+                        property <int> count: ceil(self.visible-height / 56px) + 1;
                         property <int> list-number: root.list-number;
                         function update() {
                             root.first-song = self.first;
@@ -536,7 +581,7 @@ export component MainWindow inherits Window {
                         changed count => { self.update(); }
                         changed list-number => { self.content-y = 0; }
                         for song[i] in root.songs: Row {
-                            height: 52px;
+                            height: 56px;
                             plays: true;
                             cover: song.cover;
                             has-cover: song.has-cover;
@@ -549,8 +594,8 @@ export component MainWindow inherits Window {
                     }
                 }
             }
-
             PlayerBar {
+                height: root.bar-height;
                 ready: root.ready;
                 notice: root.notice;
                 track-title: root.track-title;
@@ -576,5 +621,26 @@ export component MainWindow inherits Window {
                 toggle-mute => { root.toggle-mute(); }
             }
         }
-    }
+
+        // Rows fade out at the end of a list unless it is scrolled to its end.
+        Blend {
+            x: root.songs-end.x;
+            y: root.songs-end.y;
+            width: root.songs-end.width;
+            height: root.songs-end.height;
+            first: root.first-backdrop.songs-end;
+            second: root.second-backdrop.songs-end;
+            amount: root.blend;
+            opacity: clamp((songs-view.content-height + songs-view.content-y - songs-view.visible-height) / self.height, 0, 1);
+        }
+        Blend {
+            x: root.playlists-end.x;
+            y: root.playlists-end.y;
+            width: root.playlists-end.width;
+            height: root.playlists-end.height;
+            first: root.first-backdrop.playlists-end;
+            second: root.second-backdrop.playlists-end;
+            amount: root.blend;
+            opacity: clamp((playlists-view.content-height + playlists-view.content-y - playlists-view.visible-height) / self.height, 0, 1);
+        }    }
 }

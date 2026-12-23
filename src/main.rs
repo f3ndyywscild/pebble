@@ -4,6 +4,7 @@ mod api;
 mod auth;
 mod covers;
 mod engine;
+mod glass;
 mod instance;
 mod soloist;
 
@@ -11,7 +12,7 @@ use api::{Api, ApiError, Start, Track};
 use covers::{Cache, Cover, Loader};
 use engine::{Engine, Notice, DEVICE_NAME};
 use slint::winit_030::WinitWindowAccessor;
-use slint::{CloseRequestResponse, Color, ComponentHandle, Image, Model, ModelRc, SharedString, VecModel, Weak};
+use slint::{CloseRequestResponse, ComponentHandle, Image, Model, ModelRc, SharedString, VecModel, Weak};
 use soloist::{now_ms, Command, Repeat, State};
 use std::cell::{Cell, RefCell};
 use std::ops::Range;
@@ -27,10 +28,12 @@ slint::include_modules!();
 /// Covers are drawn at 60 px; this leaves room for high-DPI screens.
 const COVER_SIZE: u32 = 120;
 /// Drawn sizes of the covers in and above lists, before screen scaling.
-const ROW_COVER: f32 = 40.0;
+const ROW_COVER: f32 = 44.0;
 const LIST_COVER: f32 = 104.0;
 /// Rows above and below the visible ones that get their covers early.
 const SPARE_ROWS: usize = 6;
+/// A little longer than the blend of two backdrops in main.slint.
+const BLEND_TIME: Duration = Duration::from_millis(600);
 /// How many songs are handed over when there is no playlist to play from.
 const MAX_LOOSE_SONGS: usize = 100;
 const ACTIVATE_LIMIT: Duration = Duration::from_secs(4);
@@ -86,6 +89,7 @@ fn main() -> Result<(), slint::PlatformError> {
         app.open_list(Source::default());
     }
     window.show()?;
+    paint_backdrop(&window, false);
     if tray.show().is_err() {
         // Nothing would be left on screen, so closing the window ends Pebble.
         window.window().on_close_requested(|| {
@@ -313,6 +317,9 @@ impl App {
         let loader = self.covers.clone();
         let weak = self.window.clone();
         window.on_view_changed(move || show_covers(&weak.unwrap(), &loader));
+
+        let weak = self.window.clone();
+        window.on_repaint(move || paint_backdrop(&weak.unwrap(), false));
 
         let app = self.clone();
         window.on_play_song(move |index| {
@@ -558,6 +565,7 @@ impl App {
             if window.get_page() == Page::Player {
                 window.set_shown(false);
                 window.invoke_view_changed();
+                paint_backdrop(&window, false);
             } else {
                 let _ = slint::quit_event_loop();
             }
@@ -573,6 +581,7 @@ fn reveal(window: MainWindow) {
     window.window().set_minimized(false);
     window.invoke_tick();
     window.invoke_view_changed();
+    paint_backdrop(&window, false);
     // The system window may only exist after this event has been handled.
     slint::Timer::single_shot(Duration::from_millis(50), move || {
         window.window().with_winit_window(|w| w.focus_window());
@@ -585,12 +594,62 @@ struct Gallery {
     cache: Cache,
     songs: Range<usize>,
     playlists: Range<usize>,
+    backdrop: glass::Backdrop,
     /// The songs on screen belong to the previous list.
     outdated: bool,
 }
 
 thread_local! {
     static GALLERY: RefCell<Gallery> = RefCell::default();
+}
+
+/// Paints the background with its glass. A new cover blends in; after resizing
+/// the old picture is simply replaced. A hidden window keeps none.
+fn paint_backdrop(window: &MainWindow, blend: bool) {
+    if !window.get_shown() {
+        window.set_first_backdrop(Backdrop::default());
+        window.set_second_backdrop(Backdrop::default());
+        return;
+    }
+    let size = window.window().size();
+    let scale = window.window().scale_factor();
+    let place = |pane: Pane| glass::Pane {
+        x: pane.x * scale,
+        y: pane.y * scale,
+        width: pane.width * scale,
+        height: pane.height * scale,
+        radius: pane.radius * scale,
+    };
+    let panes = match window.get_page() {
+        Page::Player => vec![place(window.get_sidebar()), place(window.get_bar())],
+        _ => Vec::new(),
+    };
+    let picture = GALLERY.with_borrow(|g| glass::paint(&g.backdrop, size.width, size.height, scale, &panes));
+    let end = |pane: Pane| Image::from_rgba8(glass::fade(&picture, place(pane)));
+    let backdrop = Backdrop {
+        songs_end: end(window.get_songs_end()),
+        playlists_end: end(window.get_playlists_end()),
+        picture: Image::from_rgb8(picture.clone()),
+    };
+    let second = window.get_second_in_front() != blend;
+    if second {
+        window.set_second_backdrop(backdrop);
+    } else {
+        window.set_first_backdrop(backdrop);
+    }
+    window.set_second_in_front(second);
+    if blend {
+        // Free the old picture once it is no longer seen.
+        let weak = window.as_weak();
+        slint::Timer::single_shot(BLEND_TIME, move || {
+            let Some(window) = weak.upgrade().filter(|w| w.get_second_in_front() == second) else { return };
+            if second {
+                window.set_first_backdrop(Backdrop::default());
+            } else {
+                window.set_second_backdrop(Backdrop::default());
+            }
+        });
+    }
 }
 
 trait HasCover: Clone + 'static {
@@ -763,7 +822,7 @@ fn song_link(uri: &str) -> Option<String> {
     plain.then(|| format!("https://open.spotify.com/track/{id}"))
 }
 
-/// Follows the current song: its cover and a matching window color.
+/// Follows the current song: its cover, and the background made from it.
 fn load_current_cover(queue: Receiver<String>, app: &App) {
     let agent = covers::agent();
     while let Ok(mut url) = queue.recv() {
@@ -773,10 +832,11 @@ fn load_current_cover(queue: Receiver<String>, app: &App) {
         }
         let cover = Cover { url, size: COVER_SIZE };
         let pixels = if cover.url.is_empty() { None } else { covers::fetch(&agent, &cover) };
+        let backdrop = pixels.as_ref().map(glass::Backdrop::new).unwrap_or_default();
         app.ui(move |window| {
             window.set_has_cover(pixels.is_some());
-            let [r, g, b] = pixels.as_ref().map_or(covers::NO_TINT, covers::tint);
-            window.set_tint(Color::from_rgb_u8(r, g, b));
+            GALLERY.with_borrow_mut(|g| g.backdrop = backdrop);
+            paint_backdrop(&window, true);
             window.set_cover(pixels.map(Image::from_rgb8).unwrap_or_default());
         });
     }

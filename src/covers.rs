@@ -8,9 +8,6 @@ use std::time::Duration;
 const TIMEOUT: Duration = Duration::from_secs(8);
 const WORKERS: usize = 3;
 const CACHE_LIMIT: usize = 160;
-/// Brightest channel of the window tint; keeps the text on it readable.
-const TINT_LEVEL: f32 = 56.0;
-pub const NO_TINT: [u8; 3] = [28, 30, 36];
 
 pub type Pixels = SharedPixelBuffer<Rgb8Pixel>;
 
@@ -116,59 +113,12 @@ impl Cache {
     }
 }
 
-/// A dark color that matches the cover. Colorful pixels count more than gray ones.
-pub fn tint(pixels: &Pixels) -> [u8; 3] {
-    let mut sum = [0f32; 3];
-    for p in pixels.as_slice() {
-        let channels = [p.r as f32, p.g as f32, p.b as f32];
-        let high = channels.iter().copied().fold(0.0, f32::max);
-        let low = channels.iter().copied().fold(255.0, f32::min);
-        let weight = 1.0 + (high - low);
-        for (total, channel) in sum.iter_mut().zip(channels) {
-            *total += channel * weight;
-        }
-    }
-    let high = sum.iter().copied().fold(0.0, f32::max);
-    if high <= 0.0 {
-        return NO_TINT;
-    }
-    sum.map(|total| (total / high * TINT_LEVEL).round() as u8)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn plain(color: [u8; 3]) -> Pixels {
-        SharedPixelBuffer::clone_from_slice(&color.repeat(16), 4, 4)
-    }
-
     fn cover(n: usize) -> Cover {
         Cover { url: n.to_string(), size: 40 }
-    }
-
-    fn luminance(color: [u8; 3]) -> f32 {
-        let [r, g, b] = color.map(|c| {
-            let c = c as f32 / 255.0;
-            if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
-        });
-        0.2126 * r + 0.7152 * g + 0.0722 * b
-    }
-
-    #[test]
-    fn small_text_stays_readable_on_every_tint() {
-        // Theme.muted in widgets.slint
-        let text = luminance([0xa6, 0xad, 0xbb]);
-        for color in [[255, 255, 255], [255, 255, 0], [0, 255, 0], [255, 0, 0], [0, 0, 255], [3, 3, 3], [0, 0, 0]] {
-            let contrast = (text + 0.05) / (luminance(tint(&plain(color))) + 0.05);
-            assert!(contrast >= 4.5, "{color:?} gives {contrast}");
-        }
-    }
-
-    #[test]
-    fn tint_keeps_the_hue() {
-        let [r, g, b] = tint(&plain([200, 40, 40]));
-        assert!(r > 2 * g && g == b);
     }
 
     #[test]
