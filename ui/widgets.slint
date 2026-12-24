@@ -366,21 +366,24 @@ export component Row inherits Rectangle {
 export component Option inherits Rectangle {
     in property <string> title;
     in property <bool> chosen;
+    // Text above other options, not one itself.
+    in property <bool> heading;
     callback clicked();
 
     accessible-role: radio-button;
+    accessible-enabled: !root.heading;
     accessible-label: root.title;
     accessible-checked: root.chosen;
-    accessible-action-default => { root.clicked(); }
+    accessible-action-default => { if (!root.heading) { root.clicked(); } }
 
     border-radius: 10px;
-    background: touch.has-hover ? Theme.selected : transparent;
+    background: touch.has-hover && !root.heading ? Theme.selected : transparent;
 
     HorizontalLayout {
         padding-left: 10px;
         padding-right: 12px;
         spacing: 10px;
-        Text {
+        if !root.heading: Text {
             width: 16px;
             text: root.chosen ? "\u{e73e}" : "";
             font-family: Theme.icons;
@@ -391,15 +394,16 @@ export component Option inherits Rectangle {
         Text {
             horizontal-stretch: 1;
             text: root.title;
-            font-size: 14px;
+            font-size: root.heading ? 12px : 14px;
             font-weight: root.chosen ? 600 : 400;
-            color: Theme.text;
+            color: root.heading ? Theme.muted : Theme.text;
             overflow: elide;
             vertical-alignment: center;
         }
     }
 
     touch := TouchArea {
+        enabled: !root.heading;
         mouse-cursor: MouseCursor.pointer;
         clicked => { root.clicked(); }
     }

@@ -1,6 +1,8 @@
 //! The few Spotify Web API calls Pebble needs.
 
 use crate::auth::{self, AuthError, Tokens};
+use crate::remote::Device;
+use crate::soloist::{now_ms, Command, Repeat, State};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -48,6 +50,13 @@ pub enum Start {
         position: Option<usize>,
     },
     Tracks(Vec<String>),
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Method {
+    Get,
+    Put,
+    Post,
 }
 
 #[derive(Debug)]
@@ -165,6 +174,10 @@ impl Api {
     }
 
     fn call(&self, url: &str, query: &[(&str, &str)], body: Option<&Value>) -> Result<Value, ApiError> {
+        self.send(if body.is_some() { Method::Put } else { Method::Get }, url, query, body)
+    }
+
+    fn send(&self, method: Method, url: &str, query: &[(&str, &str)], body: Option<&Value>) -> Result<Value, ApiError> {
         // The token must never go to another server, whatever a reply links to.
         if !url.starts_with(API) {
             return Err(ApiError::Other("Spotify sent an unexpected link".into()));
@@ -174,15 +187,17 @@ impl Api {
         loop {
             let token = self.access_token(rejected.as_deref())?;
             let bearer = format!("Bearer {token}");
-            let result = match body {
-                Some(body) => self
-                    .agent
-                    .put(url)
-                    .query_pairs(query.iter().copied())
-                    .header("Authorization", &bearer)
-                    .header("Content-Type", "application/json")
-                    .send(body.to_string()),
-                None => self.agent.get(url).query_pairs(query.iter().copied()).header("Authorization", &bearer).call(),
+            let query = query.iter().copied();
+            let result = match method {
+                Method::Get => self.agent.get(url).query_pairs(query).header("Authorization", &bearer).call(),
+                Method::Put | Method::Post => {
+                    let request = if method == Method::Put { self.agent.put(url) } else { self.agent.post(url) };
+                    request
+                        .query_pairs(query)
+                        .header("Authorization", &bearer)
+                        .header("Content-Type", "application/json")
+                        .send(body.map(Value::to_string).unwrap_or_default())
+                }
             };
             let mut response = result.map_err(|e| ApiError::Other(format!("Could not reach Spotify: {e}")))?;
             let status = response.status().as_u16();
@@ -275,15 +290,49 @@ impl Api {
         Ok(())
     }
 
-    pub fn device_id(&self, name: &str) -> Result<Option<String>, ApiError> {
+    /// The devices Spotify can play on right now.
+    pub fn devices(&self) -> Result<Vec<Device>, ApiError> {
         let reply = self.call(&format!("{API}me/player/devices"), &[], None)?;
-        Ok(reply["devices"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|d| d["name"] == name)
-            .and_then(|d| d["id"].as_str())
-            .map(str::to_owned))
+        Ok(reply["devices"].as_array().into_iter().flatten().filter_map(parse_device).collect())
+    }
+
+    pub fn device_id(&self, name: &str) -> Result<Option<String>, ApiError> {
+        Ok(self.devices()?.into_iter().find(|d| d.name == name).map(|d| d.id))
+    }
+
+    /// Moves the music to another device. What was paused stays paused.
+    pub fn transfer(&self, device: &str, play: bool) -> Result<(), ApiError> {
+        let body = json!({"device_ids": [device], "play": play});
+        self.call(&format!("{API}me/player"), &[], Some(&body)).map(drop)
+    }
+
+    /// What plays, and on which device. `None` if nothing does.
+    pub fn player(&self) -> Result<Option<(Device, State)>, ApiError> {
+        Ok(parse_player(&self.call(&format!("{API}me/player"), &[], None)?))
+    }
+
+    pub fn control(&self, command: Command, device: &str) -> Result<(), ApiError> {
+        let (method, path, value) = match command {
+            Command::Activate => return Ok(()),
+            Command::Play => (Method::Put, "play", None),
+            Command::Pause => (Method::Put, "pause", None),
+            Command::Next => (Method::Post, "next", None),
+            Command::Previous => (Method::Post, "previous", None),
+            Command::Seek(ms) => (Method::Put, "seek", Some(("position_ms", ms.to_string()))),
+            Command::Volume(volume) => (Method::Put, "volume", Some(("volume_percent", volume.to_string()))),
+            Command::Shuffle(on) => (Method::Put, "shuffle", Some(("state", on.to_string()))),
+            Command::Repeat(repeat) => {
+                let name = match repeat {
+                    Repeat::Off => "off",
+                    Repeat::Context => "context",
+                    Repeat::Track => "track",
+                };
+                (Method::Put, "repeat", Some(("state", name.to_owned())))
+            }
+        };
+        let mut query = vec![("device_id", device)];
+        query.extend(value.as_ref().map(|(name, value)| (*name, value.as_str())));
+        self.send(method, &format!("{API}me/player/{path}"), &query, None).map(drop)
     }
 
     pub fn play(&self, device: &str, start: &Start) -> Result<(), ApiError> {
@@ -385,6 +434,47 @@ fn parse_items(items: &[Value], start: usize) -> Vec<Track> {
         .collect()
 }
 
+/// Leaves out devices that Spotify does not let others control.
+fn parse_device(device: &Value) -> Option<Device> {
+    if device["is_restricted"] == true {
+        return None;
+    }
+    let id = device["id"].as_str().filter(|id| !id.is_empty())?;
+    Some(Device { id: id.to_owned(), name: device["name"].as_str().unwrap_or_default().to_owned() })
+}
+
+fn parse_player(player: &Value) -> Option<(Device, State)> {
+    let device = parse_device(&player["device"])?;
+    let item = &player["item"];
+    let playing = player["is_playing"] == true;
+    let mut state = State {
+        connected: true,
+        logged_in: true,
+        active: true,
+        // Podcasts and adverts have no more than this.
+        title: item["name"].as_str().unwrap_or_default().to_owned(),
+        duration_ms: item["duration_ms"].as_u64().unwrap_or(0),
+        playing,
+        position_ms: player["progress_ms"].as_u64().unwrap_or(0),
+        position_at_ms: now_ms(),
+        speed: if playing { 1.0 } else { 0.0 },
+        volume: player["device"]["volume_percent"].as_u64().unwrap_or(100).min(100) as u8,
+        shuffle: player["shuffle_state"] == true,
+        repeat: match player["repeat_state"].as_str() {
+            Some("context") => Repeat::Context,
+            Some("track") => Repeat::Track,
+            _ => Repeat::Off,
+        },
+        ..State::default()
+    };
+    if let Some(track) = parse_track(item, 0) {
+        state.uri = track.uri;
+        state.artist = track.artist;
+        state.cover_url = track.cover_url;
+    }
+    Some((device, state))
+}
+
 fn parse_track(track: &Value, position: usize) -> Option<Track> {
     let uri = track["uri"].as_str().filter(|uri| uri.starts_with("spotify:track:"))?;
     let artists: Vec<_> =
@@ -432,6 +522,24 @@ mod tests {
     fn track(name: &str) -> Value {
         json!({"name": name, "uri": format!("spotify:track:{name}"), "duration_ms": 1000,
                "artists": [{"name": "A"}, {"name": "B"}]})
+    }
+
+    #[test]
+    fn reads_what_another_device_plays() {
+        let mut reply = json!({
+            "device": {"id": "tv", "name": "TV", "is_restricted": false, "volume_percent": 30},
+            "item": {"uri": "spotify:track:1", "name": "Song", "duration_ms": 9000, "artists": [{"name": "A"}],
+                "album": {"images": []}},
+            "is_playing": true, "progress_ms": 4000, "shuffle_state": true, "repeat_state": "context"
+        });
+        let (device, state) = parse_player(&reply).unwrap();
+        assert_eq!((device.id.as_str(), device.name.as_str()), ("tv", "TV"));
+        assert!(state.playing && state.shuffle && state.repeat == Repeat::Context);
+        assert_eq!((state.title.as_str(), state.artist.as_str(), state.volume), ("Song", "A", 30));
+        reply["item"] = Value::Null;
+        assert_eq!(parse_player(&reply).unwrap().1.title, "");
+        reply["device"]["is_restricted"] = json!(true);
+        assert!(parse_player(&reply).is_none() && parse_player(&Value::Null).is_none());
     }
 
     #[test]

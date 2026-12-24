@@ -168,17 +168,23 @@ component Setup inherits Rectangle {
     }
 }
 
-// Something Windows can play sound on. Without an id, whatever Windows uses.
+// Something to play on. Without an id, whatever Windows uses.
 export struct SoundOutput {
     id: string,
     name: string,
     chosen: bool,
+    // Another device with Spotify, not an output of this computer.
+    remote: bool,
+    // Only a line of text above the others.
+    heading: bool,
 }
 
 component PlayerBar inherits Rectangle {
     in property <[SoundOutput]> outputs;
+    // The other device that Spotify plays on.
+    in property <string> elsewhere;
     callback show-outputs();
-    callback choose-output(string);
+    callback choose-output(SoundOutput);
     // Counts up to open the menu of outputs.
     in property <int> menu-opened;
     changed menu-opened => { menu.show(); }
@@ -302,7 +308,8 @@ component PlayerBar inherits Rectangle {
                 Rectangle {
                     IconButton {
                         icon: "\u{e7f5}";
-                        label: "Sound output";
+                        label: root.elsewhere != "" ? "Playing on " + root.elsewhere : "Choose a device";
+                        active: root.elsewhere != "";
                         clicked => { root.show-outputs(); }
                     }
                     menu := PopupWindow {
@@ -311,14 +318,14 @@ component PlayerBar inherits Rectangle {
                         x: 206px - self.width;
                         y: -self.height - 32px;
                         width: 340px;
-                        height: min(root.outputs.length, 8) * 38px + 12px;
+                        height: min(root.outputs.length, 9) * 38px + 12px;
                         Rectangle {
                             border-radius: 14px;
                             border-width: 1px;
                             border-color: Theme.track;
                             background: Theme.background;
                             accessible-role: list;
-                            accessible-label: "Sound output";
+                            accessible-label: "Devices";
                             ListView {
                                 x: 6px;
                                 y: 6px;
@@ -327,9 +334,10 @@ component PlayerBar inherits Rectangle {
                                 for output in root.outputs: Option {
                                     height: 38px;
                                     title: output.name;
+                                    heading: output.heading;
                                     chosen: output.chosen;
                                     // In this order: closing ends this row, and its name with it.
-                                    clicked => { root.choose-output(output.id); menu.close(); }
+                                    clicked => { root.choose-output(output); menu.close(); }
                                 }
                             }
                         }
@@ -489,8 +497,10 @@ export component MainWindow inherits Window {
     callback change-volume(float);
     callback toggle-mute();
     in property <[SoundOutput]> outputs;
+    // The other device that Spotify plays on.
+    in property <string> elsewhere;
     callback show-outputs();
-    callback choose-output(string);
+    callback choose-output(SoundOutput);
     in-out property <int> menu-opened;
     callback tick();
 
@@ -710,6 +720,7 @@ export component MainWindow inherits Window {
             PlayerBar {
                 menu-opened: root.menu-opened;
                 outputs: root.outputs;
+                elsewhere: root.elsewhere;
                 show-outputs => { root.show-outputs(); }
                 choose-output(id) => { root.choose-output(id); }
                 height: root.bar-height;

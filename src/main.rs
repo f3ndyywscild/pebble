@@ -9,6 +9,7 @@ mod glass;
 mod instance;
 mod jukebox;
 mod outputs;
+mod remote;
 mod soloist;
 
 use api::{Api, ApiError, Start, Track};
@@ -16,6 +17,7 @@ use covers::{Cache, Cover, Loader};
 use engine::{Engine, Notice, DEVICE_NAME};
 use jukebox::Order;
 use outputs::Choice;
+use remote::Device;
 use slint::winit_030::{winit, WinitWindowAccessor};
 use slint::{CloseRequestResponse, ComponentHandle, Image, Model, ModelRc, SharedString, VecModel, Weak};
 use soloist::{now_ms, Command, Repeat, State};
@@ -42,6 +44,8 @@ const BLEND_TIME: Duration = Duration::from_millis(600);
 /// How many songs are handed over when there is no playlist to play from.
 const MAX_LOOSE_SONGS: usize = 100;
 const ACTIVATE_LIMIT: Duration = Duration::from_secs(4);
+/// How long the menu waits for Spotify's list of devices.
+const DEVICES_LIMIT: Duration = Duration::from_millis(1500);
 /// How long Soloist gets to come back with another sound output.
 const RESTART_LIMIT: Duration = Duration::from_secs(20);
 /// How long one player gets to fall silent before the other one starts.
@@ -73,6 +77,7 @@ fn main() -> Result<(), slint::PlatformError> {
 
     let (commands, queue) = channel();
     let (orders, order_queue) = channel();
+    let (remote, remote_queue) = channel();
     let (current_covers, cover_queue) = channel();
     let output = Arc::new(Choice::load(root.join("sound_output.txt")));
     let app = App {
@@ -101,7 +106,9 @@ fn main() -> Result<(), slint::PlatformError> {
         choosing: Arc::default(),
         orders,
         file_state: Arc::default(),
-        files_on: Arc::default(),
+        remote,
+        remote_state: Arc::default(),
+        controls: Arc::default(),
         current_covers,
         shown_cover: Arc::default(),
         output,
@@ -109,6 +116,7 @@ fn main() -> Result<(), slint::PlatformError> {
     };
     app.background(move |app| load_current_cover(cover_queue, &app));
     app.start_jukebox(order_queue);
+    app.start_remote(remote_queue);
     app.connect_setup(&window);
     app.connect_library(&window);
     app.connect_player(&window);
@@ -148,6 +156,17 @@ struct Source {
     uri: SharedString,
 }
 
+/// Whom the buttons and the bar at the bottom belong to.
+#[derive(Clone, Default, PartialEq)]
+enum Controls {
+    /// Spotify on this computer.
+    #[default]
+    Here,
+    Files,
+    /// Spotify on another device.
+    Remote(Device),
+}
+
 #[derive(Clone)]
 struct App {
     window: Weak<MainWindow>,
@@ -172,9 +191,10 @@ struct App {
     choosing: Arc<AtomicBool>,
     orders: Sender<Order>,
     file_state: Arc<Mutex<State>>,
-    /// The controls belong to the files instead of Spotify. Held while either is
-    /// told something, so that both never play at once.
-    files_on: Arc<Mutex<bool>>,
+    remote: Sender<remote::Order>,
+    remote_state: Arc<Mutex<State>>,
+    /// Held while a player is told something, so that two never play at once.
+    controls: Arc<Mutex<Controls>>,
     current_covers: Sender<String>,
     shown_cover: Arc<Mutex<String>>,
     /// Where both players are heard.
@@ -294,9 +314,10 @@ impl App {
         }
         *self.last_list.lock().unwrap() = Source::default();
         {
-            let mut files_on = self.files_on.lock().unwrap();
-            *files_on = false;
+            let mut controls = self.controls.lock().unwrap();
+            *controls = Controls::Here;
             let _ = self.orders.send(Order::Stop);
+            let _ = self.remote.send(remote::Order::Stop);
         }
         self.ui(|w| w.set_busy(true));
         self.background(|app| {
@@ -358,7 +379,7 @@ impl App {
             let old = std::mem::replace(&mut *app.state.lock().unwrap(), new.clone());
             // Started from another device, or later than expected.
             if new.audible() && !old.audible() {
-                app.leave_files();
+                app.take_over();
             }
             if new.logged_in && !app.engine.is_paired() {
                 app.engine.mark_paired();
@@ -381,8 +402,12 @@ impl App {
 
     /// The state of whichever player the controls belong to.
     fn current(&self) -> State {
-        let files_on = self.files_on.lock().unwrap();
-        let state = if *files_on { &self.file_state } else { &self.state };
+        let controls = self.controls.lock().unwrap();
+        let state = match *controls {
+            Controls::Here => &self.state,
+            Controls::Files => &self.file_state,
+            Controls::Remote(_) => &self.remote_state,
+        };
         let state = state.lock().unwrap().clone();
         state
     }
@@ -393,6 +418,10 @@ impl App {
         self.ui(move |w| {
             let state = app.current();
             show(&w, &state);
+            w.set_elsewhere(match app.controls() {
+                Controls::Remote(device) => device.name.into(),
+                _ => SharedString::new(),
+            });
             if let Some(tray) = app.tray.upgrade() {
                 show_in_tray(&tray, &state);
             }
@@ -406,21 +435,52 @@ impl App {
 
     /// Tells the player the controls belong to.
     fn command(&self, command: Command) {
-        let files_on = self.files_on.lock().unwrap();
-        if *files_on {
-            let _ = self.orders.send(Order::Do(command));
-        } else {
-            let _ = self.commands.send(command);
+        let controls = self.controls.lock().unwrap();
+        match *controls {
+            Controls::Here => _ = self.commands.send(command),
+            Controls::Files => _ = self.orders.send(Order::Do(command)),
+            Controls::Remote(_) => _ = self.remote.send(remote::Order::Do(command)),
         }
     }
 
-    /// Gives the controls back to Spotify and silences the files.
-    fn leave_files(&self) {
-        let mut files_on = self.files_on.lock().unwrap();
-        if std::mem::take(&mut *files_on) {
-            let _ = self.orders.send(Order::Do(Command::Pause));
+    fn start_remote(&self, queue: Receiver<remote::Order>) {
+        self.background(move |app| {
+            let on_state = |new| {
+                *app.remote_state.lock().unwrap() = new;
+                app.refresh();
+            };
+            let on_moved = |device: &Device| {
+                let here = device.name == DEVICE_NAME;
+                let mut controls = app.controls.lock().unwrap();
+                if matches!(*controls, Controls::Remote(_)) {
+                    *controls = if here { Controls::Here } else { Controls::Remote(device.clone()) };
+                }
+                drop(controls);
+                app.refresh();
+                !here
+            };
+            remote::run(queue, app.api.clone(), on_state, on_moved, |e| {
+                if matches!(e, ApiError::SignedOut) {
+                    app.take_over();
+                }
+                app.report(e);
+            });
+        });
+    }
+
+    fn controls(&self) -> Controls {
+        self.controls.lock().unwrap().clone()
+    }
+
+    /// Gives the controls to Spotify on this computer and silences the files.
+    fn take_over(&self) {
+        let mut controls = self.controls.lock().unwrap();
+        match std::mem::take(&mut *controls) {
+            Controls::Here => {}
+            Controls::Files => _ = self.orders.send(Order::Do(Command::Pause)),
+            Controls::Remote(_) => _ = self.remote.send(remote::Order::Stop),
         }
-        drop(files_on);
+        drop(controls);
         self.refresh();
     }
 
@@ -440,12 +500,20 @@ impl App {
                     return app.message("Spotify does not stop. Pause it first.".into());
                 }
             }
-            let mut files_on = app.files_on.lock().unwrap();
+            if let Controls::Remote(device) = app.controls() {
+                // Even if it seems paused: someone may just have started it.
+                match app.api.control(Command::Pause, &device.id) {
+                    Ok(()) | Err(ApiError::Forbidden(_) | ApiError::NotFound) => {}
+                    Err(e) => return app.report(e),
+                }
+            }
+            let mut controls = app.controls.lock().unwrap();
             if app.latest_play.load(SeqCst) != ticket || app.state.lock().unwrap().audible() {
                 return;
             }
             app.message(String::new());
-            *files_on = true;
+            *controls = Controls::Files;
+            let _ = app.remote.send(remote::Order::Stop);
             let _ = app.orders.send(Order::Start { tracks, first, shuffle, volume });
         });
     }
@@ -726,15 +794,25 @@ impl App {
     }
 
     fn play_now(&self, ticket: u64, start: &Start, shuffle: bool) -> Result<(), ApiError> {
-        if *self.files_on.lock().unwrap() {
-            self.command(Command::Pause);
-            wait_until(SILENCE_LIMIT, || !self.file_state.lock().unwrap().playing);
+        match self.controls() {
+            Controls::Here => {}
+            Controls::Files => {
+                self.command(Command::Pause);
+                wait_until(SILENCE_LIMIT, || !self.file_state.lock().unwrap().playing);
+            }
+            Controls::Remote(device) => {
+                if shuffle {
+                    self.api.control(Command::Shuffle(true), &device.id).map_err(|e| remote::gone(e, &device.name))?;
+                }
+                if self.latest_play.load(SeqCst) == ticket {
+                    self.api.play(&device.id, start).map_err(|e| remote::gone(e, &device.name))?;
+                    let _ = self.remote.send(remote::Order::Look);
+                }
+                return Ok(());
+            }
         }
         self.wake_player();
-        let device = self
-            .api
-            .device_id(DEVICE_NAME)?
-            .ok_or_else(|| ApiError::Other("Spotify does not see Pebble yet. Try again in a moment.".into()))?;
+        let device = self.api.device_id(DEVICE_NAME)?.ok_or_else(unseen)?;
         if self.latest_play.load(SeqCst) != ticket {
             return Ok(());
         }
@@ -742,25 +820,55 @@ impl App {
             let _ = self.commands.send(Command::Shuffle(true));
         }
         self.api.play(&device, start)?;
-        self.leave_files();
+        self.take_over();
         Ok(())
     }
 
-    /// Asks Windows what is connected, then opens the menu.
+    /// Asks Windows and Spotify what there is to play on, then opens the menu.
     fn show_outputs(&self) {
         self.background(|app| {
+            let (sender, devices) = channel();
+            app.background(move |app| _ = sender.send(app.api.devices()));
             let found = outputs::list();
+            let remote = match app.controls() {
+                Controls::Remote(device) => Some(device),
+                _ => None,
+            };
             let chosen = app.output.get();
             let missing = chosen.clone().filter(|id| found.iter().all(|o| o.id != *id));
-            let entry = |id: Option<String>, name: String| SoundOutput {
-                chosen: id == chosen,
+            let here = |id: Option<String>, name: String| SoundOutput {
+                chosen: remote.is_none() && id == chosen,
                 id: id.unwrap_or_default().into(),
                 name: name.into(),
+                ..SoundOutput::default()
             };
-            let mut entries = vec![entry(None, "Same as Windows".into())];
-            entries.extend(found.into_iter().map(|o| entry(Some(o.id), o.name)));
+            let heading = |name: &str| SoundOutput { name: name.into(), heading: true, ..SoundOutput::default() };
+            let mut entries = vec![here(None, "Same as Windows".into())];
+            entries.extend(found.into_iter().map(|o| here(Some(o.id), o.name)));
             // Until it is back, sound goes where Windows sends it.
-            entries.extend(missing.map(|id| entry(Some(id), "Your choice (not connected)".into())));
+            entries.extend(missing.map(|id| here(Some(id), "Your choice (not connected)".into())));
+
+            let (devices, hint) = match devices.recv_timeout(DEVICES_LIMIT) {
+                Ok(Ok(devices)) => (devices, "To see a phone or TV here, open Spotify on it"),
+                Ok(Err(e)) => {
+                    app.report(e);
+                    (Vec::new(), "Spotify's devices could not be loaded")
+                }
+                Err(_) => (Vec::new(), "Spotify is slow. Open this menu again"),
+            };
+            let mut others: Vec<_> = devices.into_iter().filter(|d| d.name != DEVICE_NAME).collect();
+            others.extend(remote.clone().filter(|r| others.iter().all(|d| d.id != r.id)));
+            entries.push(heading(match others.len() {
+                0 => hint,
+                _ => "Spotify on another device",
+            }));
+            entries.extend(others.into_iter().map(|device| SoundOutput {
+                chosen: remote.as_ref().is_some_and(|r| r.id == device.id),
+                id: device.id.into(),
+                name: device.name.into(),
+                remote: true,
+                ..SoundOutput::default()
+            }));
             app.ui(move |w| {
                 w.set_outputs(Rc::new(VecModel::from(entries)).into());
                 w.set_menu_opened(w.get_menu_opened() + 1);
@@ -768,18 +876,71 @@ impl App {
         });
     }
 
-    /// Moves both players to another output. Music that plays goes on there.
+    /// Moves both players to another output of this computer. Music that plays
+    /// goes on there, also when it comes from another device.
     fn choose_output(&self, id: Option<String>) {
         self.background(|app| {
             let _change = app.output_change.lock().unwrap();
-            if app.output.get() == id {
+            if app.output.get() != id {
+                if let Err(e) = app.output.set(id) {
+                    app.message(format!("Could not remember this sound output: {e}"));
+                }
+                let _ = app.orders.send(Order::Reopen);
+                app.restart_player();
+            }
+            if matches!(app.controls(), Controls::Remote(_)) {
+                if let Err(e) = app.fetch_music() {
+                    app.report(e);
+                }
+            }
+        });
+    }
+
+    /// Brings the music back from another device.
+    fn fetch_music(&self) -> Result<(), ApiError> {
+        let mut device = None;
+        let deadline = Instant::now() + ACTIVATE_LIMIT;
+        while device.is_none() && Instant::now() < deadline {
+            device = self.api.device_id(DEVICE_NAME)?;
+            if device.is_none() {
+                std::thread::sleep(Duration::from_millis(500));
+            }
+        }
+        let device = device.ok_or_else(unseen)?;
+        let playing = self.api.player()?.is_some_and(|(_, state)| state.playing);
+        self.api.transfer(&device, playing)?;
+        self.take_over();
+        self.message(String::new());
+        Ok(())
+    }
+
+    /// Lets Spotify play on another device, which the controls then belong to.
+    fn choose_device(&self, device: Device) {
+        let ticket = self.latest_play.fetch_add(1, SeqCst) + 1;
+        self.background(move |app| {
+            let _change = app.output_change.lock().unwrap();
+            let state = match app.controls() {
+                Controls::Remote(old) if old.id == device.id => return,
+                Controls::Remote(_) => app.remote_state.lock().unwrap().clone(),
+                Controls::Here => app.state.lock().unwrap().clone(),
+                // Files cannot come along, so Spotify is moved as it is: paused.
+                Controls::Files => {
+                    let _ = app.orders.send(Order::Do(Command::Pause));
+                    app.state.lock().unwrap().clone()
+                }
+            };
+            if let Err(e) = app.api.transfer(&device.id, state.playing) {
+                return app.report(remote::gone(e, &device.name));
+            }
+            let mut controls = app.controls.lock().unwrap();
+            if app.latest_play.load(SeqCst) != ticket {
                 return;
             }
-            if let Err(e) = app.output.set(id) {
-                app.message(format!("Could not remember this sound output: {e}"));
-            }
-            let _ = app.orders.send(Order::Reopen);
-            app.restart_player();
+            *controls = Controls::Remote(device.clone());
+            let state = State { connected: true, logged_in: true, active: true, ..state };
+            let _ = app.remote.send(remote::Order::Follow(device, state));
+            drop(controls);
+            app.message(String::new());
         });
     }
 
@@ -805,7 +966,7 @@ impl App {
         // Soloist starts with a volume of its own.
         let _ = self.commands.send(Command::Volume(before.volume));
         // Meanwhile the user may have started something else.
-        let unchanged = || self.latest_play.load(SeqCst) == ticket && !*self.files_on.lock().unwrap();
+        let unchanged = || self.latest_play.load(SeqCst) == ticket && self.controls() == Controls::Here;
         if !before.audible() || !unchanged() {
             return;
         }
@@ -827,7 +988,13 @@ impl App {
         let app = self.clone();
         window.on_show_outputs(move || app.show_outputs());
         let app = self.clone();
-        window.on_choose_output(move |id| app.choose_output((!id.is_empty()).then(|| id.into())));
+        window.on_choose_output(move |to| {
+            if to.remote {
+                app.choose_device(Device { id: to.id.into(), name: to.name.into() });
+            } else {
+                app.choose_output((!to.id.is_empty()).then(|| to.id.into()));
+            }
+        });
 
         // Builds a handler that turns the current state into a command.
         let on = |make: fn(&State) -> Command| {
@@ -843,7 +1010,7 @@ impl App {
                 return app.command(Command::Pause);
             }
             app.background(|app| {
-                if !*app.files_on.lock().unwrap() {
+                if app.controls() == Controls::Here {
                     app.wake_player();
                 }
                 app.command(Command::Play);
@@ -1162,6 +1329,10 @@ fn fill_rows<T: HasCover>(
         }
     }
     missing
+}
+
+fn unseen() -> ApiError {
+    ApiError::Other("Spotify does not see Pebble yet. Try again in a moment.".into())
 }
 
 /// Returns false if it took too long.

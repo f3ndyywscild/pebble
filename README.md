@@ -10,7 +10,8 @@ servers of ours, no tracking: Pebble only talks to Spotify.
 (The songs, playlists and covers in the pictures are made up.)
 
 - Liked songs, playlists and search
-- On Windows a choice of speakers or headphones (the button beside the volume)
+- On Windows a choice of where to play (the button beside the volume): speakers,
+  headphones, or Spotify on another device, which Pebble then controls
 - On Windows also your own music files, in a section of their own (see below)
 - A window drawn without a browser engine, with a light and a dark theme
 - Stays in the Windows tray, or in the background of your phone, while music plays
