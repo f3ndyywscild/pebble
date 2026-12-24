@@ -69,6 +69,9 @@ export class Api {
           method, headers, body: body && JSON.stringify(body), redirect: 'error', signal: AbortSignal.timeout(TIMEOUT),
         });
       } catch {
+        // The browser may keep even a refusal from the page, but not from the Android app.
+        const wait = Number(await this.#platform.retryAfter(url.href));
+        if (wait) throw this.#refused(kind, wait);
         throw new Problem('Could not reach Spotify. Check your connection.');
       }
       if (response.ok) {
@@ -85,13 +88,9 @@ export class Api {
         const wait = Number(response.headers.get('retry-after') ?? (await this.#platform.retryAfter(url.href)));
         if (!wait && (waits || limit)) {
           const guess = Math.min(limit?.guess * 2 || FIRST_GUESS, LONGEST_GUESS);
-          this.#limit(kind, { until: Date.now() + guess * 1000, guess });
-          throw new Busy(guess);
+          throw this.#refused(kind, guess, guess);
         }
-        if (wait > LONGEST_WAIT || waits === 2) {
-          this.#limit(kind, { until: Date.now() + Math.min(wait, LONGEST_BLOCK) * 1000 });
-          throw new Busy(wait);
-        }
+        if (wait > LONGEST_WAIT || waits === 2) throw this.#refused(kind, wait);
         waits++;
         await sleep(((wait || 2) + 1) * 1000);
       } else {
@@ -110,7 +109,7 @@ export class Api {
   #limits() {
     try {
       const { client, kinds } = JSON.parse(this.#platform.load('limits'));
-      // Spotify counts for each app in its dashboard.
+      // Another app in Spotify's dashboard may have limits of its own.
       if (client === this.#session.clientId) return kinds;
     } catch { /* Nothing was limited yet. */ }
     return {};
@@ -119,6 +118,12 @@ export class Api {
   #limit(kind, limit) {
     const kinds = { ...this.#limits(), [kind]: limit ?? undefined };
     this.#platform.save('limits', JSON.stringify({ client: this.#session.clientId, kinds }));
+  }
+
+  /** Notes that Spotify answers nothing of this kind for so long, and returns the error that says so. */
+  #refused(kind, seconds, guess) {
+    this.#limit(kind, { until: Date.now() + Math.min(seconds, LONGEST_BLOCK) * 1000, guess });
+    return new Busy(seconds);
   }
 
   /** After signing in: the lists of somebody else must not show up. */
@@ -136,6 +141,7 @@ export class Api {
   forget() {
     // Nobody waits for what still loads.
     this.#loads.clear();
+    this.#lanes = this.#lanes.map(() => Promise.resolve());
     return this.#store.forget();
   }
 

@@ -2,7 +2,7 @@
 
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { after, test } from 'node:test';
+import { after, describe, test } from 'node:test';
 import { fakeSpotify } from '../dev/fake-spotify.mjs';
 import { Api, join, kindOf } from '../web/js/api.js';
 import { API } from '../web/js/config.js';
@@ -96,8 +96,8 @@ async function phone(likes = 230) {
 const positions = (songs) => songs.map((song) => song.position);
 const upTo = (count) => Array.from({ length: count }, (_, i) => i);
 
-test('lists', { concurrency: true }, async (t) => {
-  t.test('opening the liked songs again costs at most one request', async () => {
+describe('lists', { concurrency: true }, () => {
+  test('opening the liked songs again costs at most one request', async () => {
     const it = await phone();
     const first = await it.open();
     assert.deepEqual([first.problem, first.songs.length], [null, 230]);
@@ -114,7 +114,7 @@ test('lists', { concurrency: true }, async (t) => {
     assert.deepEqual(await it.sent(), {});
   });
 
-  t.test('only new and removed liked songs are loaded', async () => {
+  test('only new and removed liked songs are loaded', async () => {
     const it = await phone();
     await it.open();
     await it.ask('like-after?count=1&uri=spotify:track:demo900');
@@ -135,7 +135,7 @@ test('lists', { concurrency: true }, async (t) => {
     assert.ok((await it.sent())[LIKED] <= 3);
   });
 
-  t.test('a list that changes while it loads is still right', async () => {
+  test('a list that changes while it loads is still right', async () => {
     const it = await phone();
     await it.ask('like-after?count=3&uri=spotify:track:demo900');
     const { songs, problem } = await it.open();
@@ -145,7 +145,7 @@ test('lists', { concurrency: true }, async (t) => {
     assert.equal(new Set(songs.map((song) => song.uri)).size, 231);
   });
 
-  t.test('goes on where a load ended', async () => {
+  test('goes on where a load ended', async () => {
     const it = await phone();
     const part = await it.open(null, (count) => count < 100);
     assert.equal(part.songs.length, 100);
@@ -158,7 +158,7 @@ test('lists', { concurrency: true }, async (t) => {
     assert.ok((await it.sent())[LIKED] <= 4);
   });
 
-  t.test('opening a list twice does not load it twice', async () => {
+  test('opening a list twice does not load it twice', async () => {
     const it = await phone();
     let opened = 0;
     const first = it.open(null, () => opened === 0);
@@ -169,7 +169,7 @@ test('lists', { concurrency: true }, async (t) => {
     assert.ok((await it.sent())[LIKED] <= 7);
   });
 
-  t.test('a playlist is only loaded when Spotify has another state of it', async () => {
+  test('a playlist is only loaded when Spotify has another state of it', async () => {
     const it = await phone();
     const first = await it.open('focus');
     assert.deepEqual(await it.sent(), { 'GET playlists': 1, 'GET playlists/items': 5 });
@@ -185,13 +185,13 @@ test('lists', { concurrency: true }, async (t) => {
     assert.equal(longer.songs.at(-1).uri, 'spotify:track:demo900');
   });
 
-  t.test('playlists of others are not listed, and empty ones are', async () => {
+  test('playlists of others are not listed, and empty ones are', async () => {
     const it = await phone();
     assert.equal((await it.open('foreign')).problem.status, 403);
     assert.deepEqual(await it.open('empty'), { songs: [], steps: [0], problem: null });
   });
 
-  t.test('the playlists are shown at once and only replaced when they changed', async () => {
+  test('the playlists are shown at once and only replaced when they changed', async () => {
     const it = await phone();
     const shown = [];
     const show = (found) => { shown.push(found.length); };
@@ -205,7 +205,7 @@ test('lists', { concurrency: true }, async (t) => {
     assert.deepEqual(await it.sent(), { 'GET me/playlists': 1 });
   });
 
-  t.test('nothing of a limited kind is sent until the limit ends, also after a restart', async () => {
+  test('nothing of a limited kind is sent until the limit ends, also after a restart', async () => {
     const it = await phone();
     await it.open();
     await it.ask('fail?status=429&after=14689&path=me/tracks');
@@ -224,13 +224,13 @@ test('lists', { concurrency: true }, async (t) => {
     assert.deepEqual(await it.sent(), {});
     // Other kinds go on.
     assert.equal((await it.open('rain')).problem, null);
-    // Another app in Spotify's dashboard has limits of its own.
+    // Another app in Spotify's dashboard may have limits of its own.
     it.session.clientId = 'other';
     assert.equal((await it.open()).problem, null);
     assert.deepEqual((await it.sent())[LIKED], 1);
   });
 
-  t.test('a limit during the first load keeps what came and says how long it takes', async () => {
+  test('a limit during the first load keeps what came and says how long it takes', async () => {
     const it = await phone();
     const wanted = it.open();
     await new Promise((done) => setTimeout(done, 300));
@@ -247,7 +247,7 @@ test('lists', { concurrency: true }, async (t) => {
     assert.deepEqual(await it.sent(), {});
   });
 
-  t.test('signing out deletes everything, also what is still loading', async () => {
+  test('signing out deletes everything, also what is still loading', async () => {
     const it = await phone();
     await it.api.playlists(() => {});
     await it.open('rain');
@@ -264,7 +264,7 @@ test('lists', { concurrency: true }, async (t) => {
     assert.deepEqual(Object.values(it.database.tables).map((table) => table.size), [0, 0, 0]);
   });
 
-  t.test('a load of before does not go on for somebody else', async () => {
+  test('a load of before does not go on for somebody else', async () => {
     const it = await phone();
     await it.open('focus');
     await it.api.call('POST', 'playlists/focus/items', { body: { uris: ['spotify:track:demo900'] } });
@@ -279,18 +279,35 @@ test('lists', { concurrency: true }, async (t) => {
     assert.equal(it.database.tables.lists.size, 0);
   });
 
-  t.test('a load that hangs does not hold up whoever signs in next', async () => {
-    const it = await phone(60);
-    const { token } = it.session;
-    it.session.token = () => new Promise(() => {});
-    it.open();
-    await new Promise((done) => setTimeout(done, 20));
-    await it.api.forget();
-    it.session.token = token;
-    assert.equal((await it.open()).songs.length, 60);
+  test('a load that hangs does not hold up whoever signs in next', async () => {
+    for (const answered of [0, 1]) {
+      const it = await phone(130);
+      const { token } = it.session;
+      let asked = 0;
+      it.session.token = () => (asked++ < answered ? token.call(it.session) : new Promise(() => {}));
+      it.open();
+      await new Promise((done) => setTimeout(done, 300));
+      assert.ok(asked > answered);
+      await it.api.forget();
+      it.session.token = token;
+      assert.equal((await it.open()).songs.length, 130);
+    }
   });
 
-  t.test('even an absurdly long limit is respected, for a week', async () => {
+  test('a limit that only the Android app can see is remembered, too', async () => {
+    const it = await phone(60);
+    let asked = 0;
+    // Nobody answers there, which looks to the page like a refusal it may not read.
+    it.session.token = async () => { asked++; return 't@1'; };
+    assert.match((await it.open()).problem.message, /Could not reach Spotify/);
+    it.platform.retryAfter = async () => '14689';
+    assert.match((await it.open()).problem.message, /about 4 hours/);
+    it.restart();
+    assert.ok((await it.open()).problem instanceof Busy);
+    assert.equal(asked, 2);
+  });
+
+  test('even an absurdly long limit is respected, for a week', async () => {
     const it = await phone(60);
     await it.ask('fail?status=429&after=99999999&path=me/tracks');
     assert.ok((await it.open()).problem instanceof Busy);
@@ -299,7 +316,7 @@ test('lists', { concurrency: true }, async (t) => {
     assert.deepEqual(await it.sent(), {});
   });
 
-  t.test('the lists of somebody else are deleted when signing in', async () => {
+  test('the lists of somebody else are deleted when signing in', async () => {
     const it = await phone();
     await it.api.welcome();
     await it.open('rain');
@@ -312,7 +329,7 @@ test('lists', { concurrency: true }, async (t) => {
     assert.equal(await it.store.owner(), 'me');
   });
 
-  t.test('works without a place to save lists', async () => {
+  test('works without a place to save lists', async () => {
     const it = await phone(60);
     it.database.run = async () => { throw new Error('denied'); };
     it.database.usable = async () => false;
@@ -322,7 +339,7 @@ test('lists', { concurrency: true }, async (t) => {
     await it.api.forget();
   });
 
-  t.test('old lists are deleted', async () => {
+  test('old lists are deleted', async () => {
     const it = await phone(60);
     await it.open();
     await it.store.clean();
