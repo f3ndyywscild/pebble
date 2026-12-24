@@ -180,6 +180,17 @@ fn bare(title: &str) -> &str {
     }
 }
 
+/// The first of the artists in the tag of a file, where all are one text.
+fn first_of(names: &str) -> &str {
+    // Keeps every letter at its place, unlike to_lowercase().
+    let low = names.to_ascii_lowercase();
+    let end = BETWEEN.iter().filter_map(|mark| low.find(mark)).min().unwrap_or(names.len());
+    match names[..end].trim() {
+        "" => names,
+        first => first,
+    }
+}
+
 /// The artist is one of those named here.
 fn is_by(names: &str, artist: &str) -> bool {
     let names = names.to_lowercase();
@@ -263,7 +274,7 @@ impl Finder {
     /// First by the exact names, which the server likes best, then by a search.
     fn ask(&self, song: &State, wanted: impl Fn() -> bool) -> Result<Found, Problem> {
         let first = api::unpack(&song.people).into_iter().map(|a| a.name).find(|n| !n.trim().is_empty());
-        let first = first.unwrap_or_else(|| song.artist.clone());
+        let first = first.unwrap_or_else(|| first_of(&song.artist).to_owned());
         let mut names = vec![song.artist.as_str()];
         if first != song.artist {
             names.push(&first);
@@ -424,6 +435,10 @@ mod tests {
             assert!(is_by(names, "Ede"), "{names}");
         }
         assert!(is_by("Sam & the Satellites", "Sam & The Satellites"));
+        for names in ["Ede", "Ede Feat. Okra", "Ede; Okra", "Ede ft Мира"] {
+            assert_eq!(first_of(names), "Ede");
+        }
+        assert_eq!([first_of("& Co"), first_of(""), first_of("İ, B")], ["& Co", "", "İ"]);
         for names in ["Ede Holm", "Medea", "", "The Ede"] {
             assert!(!is_by(names, "Ede"), "{names}");
         }
@@ -523,6 +538,24 @@ mod tests {
         let (finder, _asked) = server(vec![missing(), missing(), ("200 OK", json!([]))]);
         assert_eq!(finder.find(&song(), || true), Ok(Found::Nothing));
         assert_eq!(finder.find(&song(), || true), Ok(Found::Nothing), "remembered");
+    }
+
+    #[test]
+    fn looks_up_files_by_their_tags() {
+        let hit = record("Lamp", "Ede", 200.0, Some("[00:01.00]right\n[00:02.00]b"), None);
+        let missing = || ("404 Not Found", json!({}));
+        let (finder, asked) = server(vec![missing(), missing(), ("200 OK", json!([hit]))]);
+        let song = State {
+            uri: "file:C:\\nowhere\\my secret folder\\01.mp3".into(),
+            title: "Lamp".into(),
+            artist: "Ede feat. Okra".into(),
+            duration_ms: 200_000,
+            ..State::default()
+        };
+        assert_eq!(first_line(&finder.find(&song, || true).unwrap()), "right");
+        let asked: Vec<_> = asked.iter().collect();
+        assert!(asked[0].contains("artist_name=Ede%20feat.%20Okra&") && asked[1].contains("artist_name=Ede&"));
+        assert!(asked.iter().all(|a| !a.contains("secret") && !a.contains("mp3")));
     }
 
     #[test]
