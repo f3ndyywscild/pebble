@@ -22,7 +22,10 @@ use lyrics::{Found, Lyrics, Problem};
 use outputs::Choice;
 use remote::Device;
 use slint::winit_030::{winit, WinitWindowAccessor};
-use slint::{CloseRequestResponse, ComponentHandle, Image, Model, ModelRc, SharedString, VecModel, Weak};
+use slint::{
+    CloseRequestResponse, ComponentHandle, Image, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString,
+    VecModel, Weak,
+};
 use soloist::{now_ms, Command, Repeat, State};
 use std::cell::{Cell, RefCell};
 use std::ops::Range;
@@ -44,6 +47,8 @@ const LIST_COVER: f32 = 104.0;
 const SPARE_ROWS: usize = 6;
 /// A little longer than the blend of two backdrops in main.slint.
 const BLEND_TIME: Duration = Duration::from_millis(600);
+/// How soft the edge is behind which a new theme spreads, before screen scaling.
+const REVEAL_EDGE: f32 = 180.0;
 /// How many songs are handed over when there is no playlist to play from.
 const MAX_LOOSE_SONGS: usize = 100;
 /// How many lists the way back remembers.
@@ -59,9 +64,9 @@ const RESTART_LIMIT: Duration = Duration::from_secs(20);
 const SILENCE_LIMIT: Duration = Duration::from_secs(4);
 /// A song has to stay for so long before its lyrics are looked for.
 const LYRICS_DELAY: Duration = Duration::from_millis(250);
-/// Lines light up a little early, which looks right and makes up for players
-/// that jump to a line not quite exactly.
-const LYRICS_LEAD: u64 = 200;
+/// Lines start to light up a little early, so that they are bright when they are
+/// sung. It also makes up for players that jump to a line not quite exactly.
+const LYRICS_LEAD: u64 = 250;
 /// How long a clicked line stays lit until the player has jumped there.
 const JUMP_LIMIT: Duration = Duration::from_millis(1500);
 
@@ -79,15 +84,37 @@ fn main() -> Result<(), slint::PlatformError> {
     window.global::<Theme>().set_light(std::fs::read_to_string(&theme_file).is_ok_and(|t| t.trim() == "light"));
     window.on_toggle_theme({
         let weak = window.as_weak();
-        move || {
+        move |from| {
             let window = weak.unwrap();
+            let before = window.window().take_snapshot();
             let light = !window.global::<Theme>().get_light();
             window.global::<Theme>().set_light(light);
             paint_backdrop(&window, false);
             match_title_bar(&window);
+            if let Ok(before) = before {
+                let from = from.to_physical(window.window().scale_factor());
+                OLD_THEME.set(Some((before, [from.x as f32, from.y as f32])));
+                window.invoke_start_reveal();
+                // Windows can be told to show no animations.
+                if window.get_reveal() >= 1.0 {
+                    OLD_THEME.set(None);
+                }
+            }
             let _ = std::fs::write(&theme_file, if light { "light" } else { "dark" });
         }
     });
+
+    window.on_old_theme({
+        let weak = window.as_weak();
+        move |progress| {
+            let soft = REVEAL_EDGE * weak.unwrap().window().scale_factor();
+            OLD_THEME.with_borrow(|old| {
+                let Some((picture, from)) = old else { return Image::default() };
+                Image::from_rgba8_premultiplied(glass::hole(picture, *from, progress, soft))
+            })
+        }
+    });
+    window.on_revealed(|| OLD_THEME.set(None));
 
     let (commands, queue) = channel();
     let (orders, order_queue) = channel();
@@ -1469,6 +1496,12 @@ fn with_system_window(window: &MainWindow, action: impl FnOnce(&winit::window::W
             action(&system_window);
         }
     });
+}
+
+thread_local! {
+    /// The window in the theme that is just being left, and where the new one
+    /// spreads from.
+    static OLD_THEME: RefCell<Option<(SharedPixelBuffer<Rgba8Pixel>, [f32; 2])>> = const { RefCell::new(None) };
 }
 
 /// Windows draws the title bar itself and has to be told the theme.

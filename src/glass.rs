@@ -327,6 +327,46 @@ pub fn fade(picture: &SharedPixelBuffer<Rgb8Pixel>, area: Pane, upwards: bool) -
     piece
 }
 
+/// The picture with a hole that has a soft edge and grows with the progress,
+/// from nothing at 0 until nothing is left at 1. Colors come premultiplied.
+pub fn hole(
+    picture: &SharedPixelBuffer<Rgba8Pixel>,
+    from: [f32; 2],
+    progress: f32,
+    soft: f32,
+) -> SharedPixelBuffer<Rgba8Pixel> {
+    let (width, height) = (picture.width(), picture.height());
+    let mut rest = SharedPixelBuffer::<Rgba8Pixel>::new(width, height);
+    if width == 0 || height == 0 {
+        return rest;
+    }
+    let farthest = |at: f32, size: u32| at.abs().max((size as f32 - at).abs());
+    let reach = farthest(from[0], width).hypot(farthest(from[1], height));
+    let outer = progress * (reach + soft);
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
+    let rows = (height as usize).div_ceil(workers);
+    let length = width as usize;
+    std::thread::scope(|scope| {
+        let parts = rest.make_mut_slice().chunks_mut(rows * length).zip(picture.as_slice().chunks(rows * length));
+        for (part, (to, old)) in parts.enumerate() {
+            scope.spawn(move || {
+                for (i, (to, old)) in to.chunks_mut(length).zip(old.chunks(length)).enumerate() {
+                    let down = (part * rows + i) as f32 + 0.5 - from[1];
+                    for (x, (to, old)) in to.iter_mut().zip(old).enumerate() {
+                        let across = x as f32 + 0.5 - from[0];
+                        let gone = (outer - (across * across + down * down).sqrt()) / soft;
+                        let left = 1.0 - gone.clamp(0.0, 1.0);
+                        let share = (left * left * (3.0 - 2.0 * left) * 256.0) as u32;
+                        let part_of = |c: u8| ((c as u32 * share) >> 8) as u8;
+                        *to = Rgba8Pixel { r: part_of(old.r), g: part_of(old.g), b: part_of(old.b), a: part_of(255) };
+                    }
+                }
+            });
+        }
+    });
+    rest
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -404,6 +444,25 @@ mod tests {
         let backdrop = Backdrop::new(&cover(|x, _| if x < 30 { [0, 0, 0] } else { [200, 20, 20] }));
         let picture = paint(&backdrop, true, 240, 160, 1.0, &[]);
         assert!(picture.as_slice().iter().all(|p| p.r as i32 - p.g as i32 > 30));
+    }
+
+    #[test]
+    fn a_hole_grows_until_nothing_is_left() {
+        let mut picture = SharedPixelBuffer::<Rgba8Pixel>::new(90, 60);
+        picture.make_mut_slice().fill(Rgba8Pixel { r: 200, g: 100, b: 0, a: 255 });
+        let left = |progress| {
+            let rest = hole(&picture, [20.0, 10.0], progress, 25.0);
+            assert!(rest.as_slice().iter().all(|p| p.r <= p.a && p.g <= p.r && p.b == 0));
+            rest.as_slice().iter().map(|p| p.a as u32).collect::<Vec<_>>()
+        };
+        assert!(left(0.0).iter().all(|a| *a == 255));
+        assert!(left(1.0).iter().all(|a| *a == 0));
+        let half = left(0.5);
+        assert!(half[10 * 90 + 20] == 0 && half[59 * 90 + 89] == 255);
+        // The edge is soft, and nothing comes back.
+        assert!(half.iter().any(|a| (50..200).contains(a)));
+        assert!(left(0.6).iter().zip(&half).all(|(later, earlier)| later <= earlier));
+        assert_eq!(hole(&SharedPixelBuffer::new(0, 0), [0.0, 0.0], 0.5, 25.0).width(), 0);
     }
 
     #[test]

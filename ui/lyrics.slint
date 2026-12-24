@@ -37,7 +37,7 @@ component TimedLine inherits Rectangle {
             font-size: 26px;
             font-weight: 600;
             color: root.current ? Theme.text : Theme.dim;
-            animate color { duration: 200ms; }
+            animate color { duration: 450ms; easing: ease-out; }
             wrap: word-wrap;
         }
     }
@@ -65,16 +65,25 @@ export component LyricsView inherits Rectangle {
     out property <length> above: -flick.content-y;
     out property <length> below: flick.content-height + flick.content-y - flick.height;
 
-    // Lines can only say where they are once they have been laid out.
+    // Lines can only say where they are once they have been laid out. A new
+    // text stays unseen until then, and appears where it is sung.
     property <int> settled;
     property <int> arrived;
+    property <int> placed;
+    property <float> seen: root.placed == root.number ? 1 : 0;
+    animate seen { duration: 350ms; easing: ease-out; enabled: root.placed == root.number; }
     // False while the user looks around.
     property <bool> following: true;
     property <length> middle;
 
     function follow() {
         if (root.following) {
-            flick.scroll-to({ x: 0px, y: root.middle - flick.height * 0.42 }, root.arrived == root.number ? ScrollBehavior.smooth : ScrollBehavior.instant);
+            if (root.arrived == root.number) {
+                // Softer than what scroll-to() does.
+                flick.content-y = -clamp(root.middle - flick.height * 0.42, 0px, flick.content-height - flick.height);
+            } else {
+                flick.scroll-to({ x: 0px, y: root.middle - flick.height * 0.42 }, ScrollBehavior.instant);
+            }
             root.arrived = root.number;
         }
     }
@@ -88,7 +97,10 @@ export component LyricsView inherits Rectangle {
     Timer {
         interval: 50ms;
         running: root.visible && root.settled != root.number;
-        triggered => { root.settled = root.number; }
+        triggered => {
+            root.settled = root.number;
+            root.placed = root.number;
+        }
     }
     pause := Timer {
         interval: 4s;
@@ -104,6 +116,9 @@ export component LyricsView inherits Rectangle {
     flick := Flickable {
         width: 100%;
         height: 100%;
+        opacity: root.seen;
+        // Only for follow(): the wheel and the touchpad have their own motion.
+        animate content-y { duration: 700ms; easing: cubic-bezier(0.35, 0, 0.15, 1); }
         content-width: self.width;
         content-height: max(self.height, column.preferred-height);
         flicked => {
@@ -148,6 +163,11 @@ export component LyricsView inherits Rectangle {
     }
 
     if root.lines.length == 0: VerticalLayout {
+        // Most lyrics arrive before this has to say anything.
+        property <float> seen;
+        init => { self.seen = 1; }
+        animate seen { delay: 250ms; duration: 250ms; }
+        opacity: self.seen;
         alignment: center;
         spacing: 14px;
         Text {
