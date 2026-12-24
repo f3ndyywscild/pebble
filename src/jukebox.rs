@@ -5,7 +5,10 @@ use crate::api::Track;
 use crate::files::{self, careful};
 use crate::soloist::{now_ms, Command, Repeat, State};
 use rodio::source::SeekError;
-use rodio::{ChannelCount, Decoder, DeviceSinkBuilder, MixerDeviceSink, Player, Sample, SampleRate, Source};
+use rodio::{
+    ChannelCount, CpalError, CpalErrorKind, Decoder, DeviceSinkBuilder, MixerDeviceSink, Player, Sample, SampleRate,
+    Source,
+};
 use std::fs::File;
 use std::io::BufReader;
 use std::path::Path;
@@ -178,9 +181,14 @@ impl<S: Fn(State), P: Fn(String)> Jukebox<S, P> {
             }
             Command::Seek(ms) => {
                 let to = Duration::from_millis(ms);
-                match self.output {
-                    Some(_) => self.play(to),
-                    None => self.paused_at = to,
+                if self.output.is_none() {
+                    self.paused_at = to;
+                } else if let Err(trouble) = self.open(to) {
+                    match trouble {
+                        // What is open already plays on.
+                        Trouble::File => (self.on_problem)("This file cannot be opened any more.".into()),
+                        Trouble::Sound => self.no_sound(to),
+                    }
                 }
             }
             Command::Volume(volume) => {
@@ -235,11 +243,7 @@ impl<S: Fn(State), P: Fn(String)> Jukebox<S, P> {
         for _ in 0..self.queue.tracks.len() {
             match self.open(from) {
                 Ok(()) => return,
-                Err(Trouble::Sound) => {
-                    self.output = None;
-                    self.paused_at = from;
-                    return (self.on_problem)("Windows has no sound output to play on.".into());
-                }
+                Err(Trouble::Sound) => return self.no_sound(from),
                 Err(Trouble::File) => {
                     let title = self.queue.current().map_or("", |t| &t.title);
                     (self.on_problem)(format!("Skipped \"{title}\": it cannot be played."));
@@ -252,6 +256,12 @@ impl<S: Fn(State), P: Fn(String)> Jukebox<S, P> {
         }
         self.output = None;
         self.paused_at = Duration::ZERO;
+    }
+
+    fn no_sound(&mut self, at: Duration) {
+        self.output = None;
+        self.paused_at = at;
+        (self.on_problem)("Windows has no sound output to play on.".into());
     }
 
     fn open(&mut self, from: Duration) -> Result<(), Trouble> {
@@ -336,7 +346,13 @@ fn open_device() -> Option<(MixerDeviceSink, Arc<AtomicBool>)> {
     let lost = Arc::new(AtomicBool::new(false));
     let flag = lost.clone();
     let builder = DeviceSinkBuilder::from_default_device().ok()?;
-    let mut device = builder.with_error_callback(move |_| flag.store(true, SeqCst)).open_stream().ok()?;
+    let on_error = move |error: CpalError| {
+        // These are only worth a crackle, the sound goes on.
+        if !matches!(error.kind(), CpalErrorKind::Xrun | CpalErrorKind::RealtimeDenied | CpalErrorKind::DeviceChanged) {
+            flag.store(true, SeqCst);
+        }
+    };
+    let mut device = builder.with_error_callback(on_error).open_stream().ok()?;
     device.log_on_drop(false);
     Some((device, lost))
 }
