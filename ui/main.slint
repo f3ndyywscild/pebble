@@ -803,6 +803,9 @@ export component MainWindow inherits Window {
 
     if root.page == Page.player: keys := FocusScope {
         init => { self.focus(); }
+        // The search is out of sight in the large view, so nothing may be typed there.
+        property <bool> now-open: root.now-open;
+        changed now-open => { if (self.now-open) { self.focus(); } }
         key-pressed(event) => {
             // The second letters are the same keys on a Russian keyboard.
             if (event.modifiers.control && (event.text == "f" || event.text == "\u{430}")) { root.now-open = false; search-box.focus(); return accept; }
@@ -834,7 +837,7 @@ export component MainWindow inherits Window {
                 vertical-stretch: 1;
                 spacing: 14px;
                 // Hidden, not gone, so that the lists stay where they were.
-                visible: root.opened < 1;
+                visible: root.opened < 1 || !root.now-open;
 
                 VerticalLayout {
                     opacity: 1 - root.opened;
