@@ -1,7 +1,7 @@
 // What differs between the Android app and a browser: where the sign-in is
 // kept, how Spotify's sign-in page comes back, and the controls outside Pebble.
 
-import { Problem } from './util.js';
+import { Problem, sleep } from './util.js';
 
 /** In the Android app, MainActivity.java answers over a private message port. */
 class AndroidPlatform {
@@ -13,6 +13,7 @@ class AndroidPlatform {
   #handlers = {};
   #listening = null;
   #answer = null;
+  #waits = new Map();
 
   start() {
     return new Promise((ready) => {
@@ -31,6 +32,7 @@ class AndroidPlatform {
       this.on('listening', (reply) => this.#listening?.(reply));
       this.on('redirect', ({ query }) => this.#answer?.(query));
       this.on('visible', ({ on }) => { this.visible = on; });
+      this.on('limited', ({ url, seconds }) => this.#waits.set(url, seconds));
     });
   }
 
@@ -63,6 +65,17 @@ class AndroidPlatform {
       this.#answer = answer;
       this.browse(url);
     });
+  }
+
+  /**
+   * How many seconds Spotify wants to be left alone after it refused this
+   * request. The app hears of it on its own way, maybe a little later.
+   */
+  async retryAfter(url) {
+    for (let i = 0; i < 20 && !this.#waits.has(url); i++) await sleep(50);
+    const seconds = this.#waits.get(url) ?? null;
+    this.#waits.delete(url);
+    return seconds;
   }
 
   returned() { return null; }
@@ -107,6 +120,9 @@ class WebPlatform {
     location.assign(url);
     return new Promise(() => {});
   }
+
+  /** Browsers do not tell. */
+  async retryAfter() { return null; }
 
   returned() {
     const query = location.search;

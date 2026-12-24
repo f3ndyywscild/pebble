@@ -35,7 +35,7 @@ const PLAYLISTS = [
 ];
 const LIKED = 1234;
 
-export function fakeSpotify() {
+export function fakeSpotify({ likes = LIKED } = {}) {
   const codes = new Map();
   let access = 0;
   let refresh = 'refresh0';
@@ -136,7 +136,7 @@ export function fakeSpotify() {
       }
       if (path === 'me/tracks') {
         // The latest come first.
-        const songs = [...[...liked].reverse().map((uri) => trackOf(uri, origin)), ...range(0, LIKED, (i) => makeTrack(i, origin)).filter((t) => !gone.has(t.uri) && !liked.has(t.uri))];
+        const songs = [...[...liked].reverse().map((uri) => trackOf(uri, origin)), ...range(0, likes, (i) => makeTrack(i, origin)).filter((t) => !gone.has(t.uri) && !liked.has(t.uri))];
         return page((from, to) => songs.slice(from, to).map((track) => ({ track })), songs.length, 50);
       }
       const about = /^playlists\/(\w+)$/.exec(path)?.[1];
@@ -262,7 +262,8 @@ export function fakeSpotify() {
       return true;
     }
     // For tests: the next answers fail with this status, or only those to paths
-    // that start like this; look at the player; or count the requests.
+    // that start like this; look at the player; or count the requests. With
+    // after=none a limit does not say how long it takes, as in browsers.
     if (path === 'fail') {
       return send(200, Object.assign(faults, {
         status: Number(searchParams.get('status')), count: Number(searchParams.get('count') ?? 1),
@@ -284,7 +285,7 @@ export function fakeSpotify() {
       if (elsewhere.count > 0 && --elsewhere.count === 0) liked.add(elsewhere.uri);
       if (faults.count > 0 && path.slice(3).startsWith(faults.path)) {
         faults.count--;
-        response.setHeader('Retry-After', faults.after);
+        if (faults.after !== 'none') response.setHeader('Retry-After', faults.after);
         return send(faults.status, { error: { message: 'Made to fail' } });
       }
       if (request.headers.authorization !== `Bearer access${access}`) return send(401);

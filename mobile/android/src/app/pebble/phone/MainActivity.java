@@ -33,6 +33,7 @@ import java.io.InputStream;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import org.json.JSONException;
 import org.json.JSONObject;
 
@@ -115,6 +116,16 @@ public final class MainActivity extends Activity {
         }
 
         @Override
+        public void onReceivedHttpError(WebView view, WebResourceRequest request, WebResourceResponse response) {
+            // How long Spotify wants to be left alone. Spotify does not let the page read this itself.
+            if (view != web || response.getStatusCode() != 429 || response.getResponseHeaders() == null) return;
+            for (Map.Entry<String, String> header : response.getResponseHeaders().entrySet()) {
+                if (!"retry-after".equalsIgnoreCase(header.getKey())) continue;
+                tellLimit(request.getUrl().toString(), header.getValue());
+            }
+        }
+
+        @Override
         public boolean onRenderProcessGone(WebView view, RenderProcessGoneDetail detail) {
             // Android took the memory back. Start the page again instead of crashing.
             if (view != web) return true;
@@ -192,6 +203,14 @@ public final class MainActivity extends Activity {
 
     private void send(JSONObject message) {
         if (port != null && message.length() > 0) port.postMessage(new WebMessage(message.toString()));
+    }
+
+    private void tellLimit(String url, String seconds) {
+        try {
+            send(new JSONObject().put("t", "limited").put("url", url).put("seconds", seconds));
+        } catch (JSONException impossible) {
+            throw new IllegalStateException(impossible);
+        }
     }
 
     void receive(JSONObject message) throws JSONException {

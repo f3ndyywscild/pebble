@@ -9,8 +9,9 @@ import { parseImages } from './api.js';
 /** Not "Pebble": the Windows version finds its own player by that name. */
 export const DEVICE_NAME = 'Pebble Phone';
 const START_LIMIT = 12_000;
+/** Spotify limits how much Pebble may ask in a day, so not more often than this. */
 const POLL_PLAYING = 5_000;
-const POLL_IDLE = 15_000;
+const POLL_IDLE = 20_000;
 /** Spotify needs a moment before it reports the effect of a command. */
 const SETTLE = 700;
 const REPEATS = ['off', 'context', 'track'];

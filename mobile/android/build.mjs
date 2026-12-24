@@ -10,8 +10,8 @@ import { homedir } from 'node:os';
 import { delimiter, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '0.6.0';
-const VERSION_CODE = 6;
+const VERSION = '0.6.1';
+const VERSION_CODE = 7;
 const MIN_SDK = 26;
 const TARGET_SDK = 35;
 

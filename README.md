@@ -99,7 +99,8 @@ What it keeps, only on your device:
 | Your sign-in (a refresh token) | Windows Credential Manager, entry "Pebble" | encrypted with a key from the Android Keystore |
 | Client ID and theme | `.pebble` in your user folder | the app's private storage |
 | Where your music files are, chosen sound output | `.pebble` in your user folder | – |
-| Your lists from Spotify, so that only changes need loading, and which requests Spotify has limited | `.pebble` in your user folder | – |
+| Your lists from Spotify and the ID of the account they belong to, so that only changes need loading | `.pebble` in your user folder | the app's private storage |
+| Which requests Spotify has limited, and until when | `.pebble` in your user folder | the app's private storage |
 | Soloist, its key, its own sign-in and downloaded songs | `.pebble\soloist` in your user folder | – |
 
 Your music files are only read, never changed or sent anywhere. Files that are
@@ -110,8 +111,9 @@ Your password never passes through Pebble: you sign in on Spotify's page in your
 browser. Pebble asks Spotify for permission to read your playlists and liked
 songs and to see and control what plays. On Windows it also asks to change them,
 and only does so when you add or remove a song. The phone app also asks for your email
-address and subscription type, because Spotify's Web Playback SDK demands it;
-Pebble itself never reads them.
+address and subscription type, because Spotify's Web Playback SDK demands it.
+Spotify also sends them when Pebble asks which account is signed in, but Pebble
+only takes the account's ID from that answer.
 
 What it connects to: Spotify's sign-in, Web API, picture servers and, for the
 sound, Soloist (Windows) or the Web Playback SDK (Android). What Spotify learns
@@ -123,7 +125,8 @@ from that is covered by [Spotify's privacy policy](https://www.spotify.com/priva
   the sign-in, the saved lists and the whole `soloist` folder. To remove the rest, quit Pebble and
   delete `.pebble` in your user folder.
 - **Android**: tap the bar at the bottom, then the device name at the bottom of the
-  player, then **Sign out** twice. Uninstalling the app deletes everything.
+  player, then **Sign out** twice. This deletes the sign-in and the saved lists.
+  Uninstalling the app deletes the rest.
 - To take the permission back at Spotify, remove your app on
   [spotify.com/account/apps](https://www.spotify.com/account/apps).
 

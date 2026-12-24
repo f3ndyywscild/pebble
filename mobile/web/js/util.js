@@ -6,6 +6,22 @@ export class SignedOut extends Problem {
 export class NotFound extends Problem {
   constructor() { super('Spotify could not find that.'); }
 }
+/** Spotify answers no more requests of this kind for so many seconds. */
+export class Busy extends Problem {
+  constructor(seconds) { super(`Spotify's limit for requests is reached. Try again in ${about(seconds)}.`); }
+}
+/** The list became another one while its pages were loading. */
+export class Changed extends Problem {
+  constructor() { super('The list keeps changing. Open it again in a moment.'); }
+}
+
+/** A length of time in words. */
+export function about(seconds) {
+  if (seconds <= 90) return 'a minute';
+  if (seconds <= 5400) return `${Math.ceil(seconds / 60)} minutes`;
+  if (seconds <= 129_600) return `about ${Math.round(seconds / 3600)} hours`;
+  return `about ${Math.round(seconds / 86_400)} days`;
+}
 
 export const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
 export const clamp = (value, low, high) => Math.min(Math.max(value, low), high);

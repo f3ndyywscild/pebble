@@ -28,10 +28,10 @@ export class List {
     });
   }
 
-  /** Shows a new list from its top. */
-  replace(items) {
+  /** Shows a new list from its top, or a newer state of the same list where it is. */
+  replace(items, stay = false) {
     this.items = items;
-    this.#view.scrollTop = 0;
+    if (!stay) this.#view.scrollTop = 0;
     this.update();
   }
 

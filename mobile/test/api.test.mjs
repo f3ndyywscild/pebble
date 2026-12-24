@@ -25,6 +25,8 @@ function store(values = {}) {
   return { values, load: (key) => values[key] ?? null, save(key, value) { values[key] = value; } };
 }
 
+const api = () => new Api(session(), { ...store(), retryAfter: async () => null });
+
 const track = (name) => ({ name, uri: `spotify:track:${name}`, duration_ms: 1000, artists: [{ name: 'A' }, { name: 'B' }] });
 
 test('positions count entries that are not shown', () => {
@@ -70,34 +72,34 @@ test('drops playlists with unusable IDs', () => {
 test('never sends the token to other servers', async () => {
   const seen = serve();
   for (const url of ['https://example.com/v1/', 'http://api.spotify.com/v1/', 'https://api.spotify.com.evil.test/v1/', '//evil.test/', '../../x']) {
-    await assert.rejects(new Api(session()).call('GET', url), /unexpected/, url);
+    await assert.rejects(api().call('GET', url), /unexpected/, url);
   }
   assert.equal(seen.length, 0);
 });
 
 test('asks once more with a new token, then gives up', async () => {
   let seen = serve([401], [200, { items: [], total: 0 }]);
-  await new Api(session()).call('GET', 'me/tracks');
+  await api().call('GET', 'me/tracks');
   assert.deepEqual(seen.map((r) => r.auth), ['Bearer one', 'Bearer two']);
   seen = serve([401], [401]);
-  await assert.rejects(new Api(session()).call('GET', 'me/tracks'), SignedOut);
+  await assert.rejects(api().call('GET', 'me/tracks'), SignedOut);
   serve([404]);
-  await assert.rejects(new Api(session()).call('GET', 'me/tracks'), NotFound);
+  await assert.rejects(api().call('GET', 'me/tracks'), NotFound);
   serve([0]);
-  await assert.rejects(new Api(session()).call('GET', 'me/tracks'), /Could not reach Spotify/);
+  await assert.rejects(api().call('GET', 'me/tracks'), /Could not reach Spotify/);
 });
 
 test('waits when Spotify asks for it, but not for long', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const seen = serve([429, undefined, { 'retry-after': '1' }], [200, { ok: true }]);
-  const reply = new Api(session()).call('GET', 'me/player');
+  const reply = api().call('GET', 'me/player');
   while (seen.length < 2) {
     await new Promise((done) => setImmediate(done));
     t.mock.timers.tick(2000);
   }
   assert.deepEqual(await reply, { ok: true });
   serve([429, undefined, { 'retry-after': '900' }]);
-  await assert.rejects(new Api(session()).call('GET', 'me/player'), /wait 900 seconds/);
+  await assert.rejects(api().call('GET', 'me/player'), /Try again in 15 minutes/);
 });
 
 test('builds play requests', () => {

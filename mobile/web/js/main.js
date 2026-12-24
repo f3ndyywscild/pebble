@@ -7,6 +7,7 @@ import { icon, setIcon } from './icons.js';
 import { List } from './list.js';
 import { platform } from './platform.js';
 import { Player, positionNow } from './player.js';
+import { Store } from './store.js';
 import { NotFound, Problem, SignedOut, clock, mix, songLink, validClientId } from './util.js';
 
 /** How many songs are handed over when there is no playlist to play from. */
@@ -21,7 +22,8 @@ const root = document.documentElement;
 const wide = matchMedia('(min-width: 760px)');
 
 const session = new Session(platform);
-const api = new Api(session);
+const store = new Store();
+const api = new Api(session, platform, store);
 const player = new Player({ api, session, platform, changed: showState, report });
 const backdrop = new Backdrop($('backdrop').children);
 
@@ -231,9 +233,9 @@ async function load(next, request) {
   let problem = '';
   let final = false;
   try {
-    await request((tracks) => {
+    await request((tracks, anew) => {
       if (!current()) return false;
-      if (outdated) songs.replace(tracks);
+      if (outdated || anew) songs.replace(tracks, anew);
       else songs.add(tracks);
       outdated = false;
       showHead();
@@ -280,12 +282,16 @@ async function loadPlaylists() {
   const number = ++latestPlaylists;
   $('playlists-nothing').hidden = true;
   $('playlists').hidden = false;
+  let shown = false;
   try {
-    const found = await api.playlists();
-    if (number === latestPlaylists) playlists.replace(found);
+    await api.playlists((found) => {
+      if (number !== latestPlaylists) return;
+      playlists.replace(found, shown);
+      shown = true;
+    });
   } catch (error) {
     if (number !== latestPlaylists) return;
-    if (error instanceof SignedOut) return report(error);
+    if (error instanceof SignedOut || shown) return report(error);
     $('playlists-nothing').hidden = false;
     $('playlists').hidden = true;
     $('playlists-nothing').firstElementChild.textContent = error.message;
@@ -546,12 +552,14 @@ function signOut() {
   list = { ...LIKED };
   lastList = null;
   session.signOut();
+  const forgotten = api.forget();
   player.stop();
   playlists.replace([]);
   songs.replace([]);
   clearSearch();
   showSetup();
   say('');
+  forgotten.catch(report);
 }
 
 function showApp() {
@@ -591,6 +599,7 @@ $('dashboard').onclick = () => platform.browse('https://developer.spotify.com/da
 async function finishSignIn({ clientId, redirect, state, verifier }, query) {
   const code = readRedirect(query, state);
   await session.finishSignIn({ clientId, code, redirect, verifier });
+  await api.welcome();
   showApp();
 }
 
@@ -628,5 +637,6 @@ async function start() {
   if (!platform.inApp && 'serviceWorker' in navigator && location.protocol === 'https:') {
     navigator.serviceWorker.register('sw.js').catch(() => {});
   }
+  await store.clean();
 }
 start().catch(report);
