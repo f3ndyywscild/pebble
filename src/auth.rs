@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 const TOKEN_URL: &str = "https://accounts.spotify.com/api/token";
 const REDIRECT_PORT: u16 = 8990;
-const SCOPES: &str = "playlist-read-private%20playlist-read-collaborative%20user-library-read%20user-read-playback-state%20user-modify-playback-state";
+const SCOPES: &str = "playlist-read-private%20playlist-read-collaborative%20user-library-read%20user-library-modify%20playlist-modify-public%20playlist-modify-private%20user-read-playback-state%20user-modify-playback-state";
 const SIGN_IN_LIMIT: Duration = Duration::from_secs(300);
 
 pub struct Tokens {

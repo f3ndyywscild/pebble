@@ -299,8 +299,61 @@ export component Cover inherits Rectangle {
     }
 }
 
+// Text that opens something.
+export component Link inherits Text {
+    callback clicked();
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-action-default => { root.clicked(); }
+    overflow: elide;
+    if touch.has-hover: Rectangle {
+        y: parent.height - 1px;
+        height: 1px;
+        background: root.color;
+    }
+    touch := TouchArea {
+        mouse-cursor: MouseCursor.pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+export struct Person {
+    id: string,
+    name: string,
+}
+
+// Artists next to each other, each of them a link.
+export component People inherits HorizontalLayout {
+    in property <[Person]> people;
+    in property <length> font-size: 12px;
+    callback chosen(Person);
+    alignment: start;
+    for person[i] in root.people: HorizontalLayout {
+        Link {
+            text: person.name;
+            font-size: root.font-size;
+            color: Theme.muted;
+            clicked => { root.chosen(person); }
+        }
+        if i < root.people.length - 1: Text {
+            text: ", ";
+            font-size: root.font-size;
+            color: Theme.muted;
+        }
+    }
+}
+
 // One clickable line in a list: a cover, a title, and optionally details and a length.
 export component Row inherits Rectangle {
+    // Shown as links in place of the details.
+    in property <[Person]> people;
+    in property <string> album;
+    // Offers to add the song to a list.
+    in property <bool> addable;
+    callback person-chosen(Person);
+    callback album-chosen();
+    // Gives the place of the button in the window.
+    callback add(Point);
     in property <string> title;
     in property <string> details;
     in property <string> length-text;
@@ -320,45 +373,80 @@ export component Row inherits Rectangle {
     border-radius: 14px;
     background: root.active ? Theme.selected : touch.has-hover ? Theme.hover : transparent;
 
-    HorizontalLayout {
-        padding: 6px;
-        padding-right: 16px;
-        spacing: 12px;
-        Cover {
-            width: self.height;
-            source: root.cover;
-            loaded: root.has-cover;
-            icon: root.icon;
-            badge: !root.plays ? "" : touch.has-hover ? "\u{f5b0}" : root.active ? "\u{e767}" : "";
-        }
-        VerticalLayout {
-            alignment: center;
-            horizontal-stretch: 1;
-            Text {
-                text: root.title;
-                font-size: 14px;
-                font-weight: root.active ? 600 : 400;
-                color: Theme.text;
-                overflow: elide;
-            }
-            if root.details != "": Text {
-                text: root.details;
-                font-size: 12px;
-                color: Theme.muted;
-                overflow: elide;
-            }
-        }
-        if root.length-text != "": Text {
-            text: root.length-text;
-            font-size: 12px;
-            color: Theme.muted;
-            vertical-alignment: center;
-        }
-    }
-
+    // Links and buttons lie on top of it; it still knows of the pointer then.
     touch := TouchArea {
         mouse-cursor: MouseCursor.pointer;
         clicked => { root.chosen(); }
+
+        HorizontalLayout {
+            padding: 6px;
+            padding-right: 16px;
+            spacing: 12px;
+            Cover {
+                width: self.height;
+                source: root.cover;
+                loaded: root.has-cover;
+                icon: root.icon;
+                badge: !root.plays ? "" : touch.has-hover ? "\u{f5b0}" : root.active ? "\u{e767}" : "";
+            }
+            VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 1;
+                Text {
+                    text: root.title;
+                    font-size: 14px;
+                    font-weight: root.active ? 600 : 400;
+                    color: Theme.text;
+                    overflow: elide;
+                }
+                if root.people.length > 0: People {
+                    people: root.people;
+                    chosen(person) => { root.person-chosen(person); }
+                }
+                if root.people.length == 0 && root.details != "": Text {
+                    text: root.details;
+                    font-size: 12px;
+                    color: Theme.muted;
+                    overflow: elide;
+                }
+            }
+            if root.album != "": VerticalLayout {
+                width: root.width * 0.28;
+                alignment: center;
+                HorizontalLayout {
+                    alignment: start;
+                    Link {
+                        text: root.album;
+                        font-size: 12px;
+                        color: Theme.muted;
+                        clicked => { root.album-chosen(); }
+                    }
+                }
+            }
+            if root.addable: VerticalLayout {
+                alignment: center;
+                // Only unseen, so that screen readers still find it.
+                Rectangle {
+                    width: 30px;
+                    height: 30px;
+                    opacity: touch.has-hover ? 1 : 0;
+                    IconButton {
+                        size: 30px;
+                        icon: "\u{e710}";
+                        label: "Add to a playlist or Liked songs";
+                        clicked => { root.add(self.absolute-position); }
+                    }
+                }
+            }
+            if root.length-text != "": Text {
+                width: 40px;
+                horizontal-alignment: right;
+                text: root.length-text;
+                font-size: 12px;
+                color: Theme.muted;
+                vertical-alignment: center;
+            }
+        }
     }
 }
 

@@ -114,6 +114,7 @@ fn read_track(path: &Path, metadata: &Metadata, uri: String) -> Track {
         position: 0,
         cover_url: uri.clone(),
         uri,
+        ..Track::default()
     }
 }
 

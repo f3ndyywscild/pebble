@@ -12,7 +12,7 @@ mod outputs;
 mod remote;
 mod soloist;
 
-use api::{Api, ApiError, Start, Track};
+use api::{Api, ApiError, Artist, Header, Item, Start, Track};
 use covers::{Cache, Cover, Loader};
 use engine::{Engine, Notice, DEVICE_NAME};
 use jukebox::Order;
@@ -43,6 +43,10 @@ const SPARE_ROWS: usize = 6;
 const BLEND_TIME: Duration = Duration::from_millis(600);
 /// How many songs are handed over when there is no playlist to play from.
 const MAX_LOOSE_SONGS: usize = 100;
+/// How many lists the way back remembers.
+const MAX_HISTORY: usize = 50;
+/// How long the window says that a song was added.
+const DONE_TIME: Duration = Duration::from_secs(4);
 const ACTIVATE_LIMIT: Duration = Duration::from_secs(4);
 /// How long the menu waits for Spotify's list of devices.
 const DEVICES_LIMIT: Duration = Duration::from_millis(1500);
@@ -92,7 +96,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 });
             }
         }),
-        last_list: Arc::default(),
+        history: Arc::default(),
         api: Arc::new(Api::new(root.clone())),
         engine: Arc::new(Engine::new(&root, output.clone())),
         state: Arc::default(),
@@ -131,7 +135,7 @@ fn main() -> Result<(), slint::PlatformError> {
     }
     if app.api.has_sign_in() {
         app.load_playlists();
-        app.open_list(Source::default());
+        app.open_list(Source::Liked);
     }
     window.show()?;
     paint_backdrop(&window, false);
@@ -146,14 +150,26 @@ fn main() -> Result<(), slint::PlatformError> {
     slint::run_event_loop()
 }
 
-/// What a list shows: the user's files, a playlist, or the liked songs when
-/// there is no `id`.
-#[derive(Clone, Default)]
-struct Source {
-    files: bool,
-    id: Option<String>,
-    title: SharedString,
-    uri: SharedString,
+/// What a list shows.
+#[derive(Clone, PartialEq)]
+enum Source {
+    Liked,
+    Files,
+    Playlist {
+        id: String,
+        title: String,
+        cover_url: String,
+    },
+    Album {
+        id: String,
+        title: String,
+    },
+    Artist {
+        id: String,
+        title: String,
+    },
+    /// The second value asks for more than the first results.
+    Search(String, bool),
 }
 
 /// Whom the buttons and the bar at the bottom belong to.
@@ -172,8 +188,8 @@ struct App {
     window: Weak<MainWindow>,
     tray: Weak<Tray>,
     covers: Loader,
-    /// The list to go back to when a search ends.
-    last_list: Arc<Mutex<Source>>,
+    /// The lists opened so far. The last one is on screen.
+    history: Arc<Mutex<Vec<Source>>>,
     api: Arc<Api>,
     engine: Arc<Engine>,
     state: Arc<Mutex<State>>,
@@ -219,8 +235,12 @@ impl App {
     }
 
     fn report(&self, error: ApiError) {
-        if matches!(error, ApiError::SignedOut) {
-            self.ui(|w| {
+        if matches!(error, ApiError::SignedOut | ApiError::NotPermitted) {
+            let signed_in = matches!(error, ApiError::NotPermitted);
+            let client_id = self.api.client_id();
+            self.ui(move |w| {
+                w.set_signed_in(signed_in);
+                w.set_client_id(client_id.into());
                 w.set_page(Page::SignIn);
                 reveal(w);
             });
@@ -259,7 +279,16 @@ impl App {
         window.on_sign_out(move || app.sign_out());
 
         let app = self.clone();
-        window.on_stay_signed_in(move || app.window.unwrap().set_page(app.current_page()));
+        window.on_stay_signed_in(move || {
+            let window = app.window.unwrap();
+            if window.get_page() == Page::SignIn {
+                // Stops waiting for the browser.
+                app.latest_sign_in.fetch_add(1, SeqCst);
+                window.set_busy(false);
+                window.set_message(SharedString::new());
+            }
+            window.set_page(app.current_page());
+        });
 
         let app = self.clone();
         window.on_open_link(move |link| {
@@ -301,7 +330,7 @@ impl App {
             });
             if signed_in {
                 app.load_playlists();
-                app.open_list(Source::default());
+                app.open_list(Source::Liked);
             }
         });
     }
@@ -312,7 +341,7 @@ impl App {
         for latest in [&self.latest_sign_in, &self.latest_list, &self.latest_play] {
             latest.fetch_add(1, SeqCst);
         }
-        *self.last_list.lock().unwrap() = Source::default();
+        self.history.lock().unwrap().clear();
         {
             let mut controls = self.controls.lock().unwrap();
             *controls = Controls::Here;
@@ -328,6 +357,7 @@ impl App {
                 w.set_loading(false);
                 replace_songs(&w, Vec::new());
                 replace_playlists(&w, Vec::new());
+                w.set_signed_in(false);
                 w.set_page(Page::SignIn);
                 w.set_message(result.err().unwrap_or_default().into());
             });
@@ -520,10 +550,10 @@ impl App {
 
     fn connect_library(&self, window: &MainWindow) {
         let app = self.clone();
-        window.on_open_liked(move || app.open_list(Source::default()));
+        window.on_open_liked(move || app.open_list(Source::Liked));
 
         let app = self.clone();
-        window.on_open_files(move || app.open_list(Source { files: true, ..Source::default() }));
+        window.on_open_files(move || app.open_list(Source::Files));
 
         let app = self.clone();
         window.on_choose_folder(move || app.choose_folder());
@@ -532,25 +562,66 @@ impl App {
         window.on_open_playlist(move |index| {
             let Some(window) = app.window.upgrade() else { return };
             if let Some(entry) = window.get_playlists().row_data(index as usize) {
-                app.open_list(Source { files: false, id: Some(entry.id.into()), title: entry.name, uri: entry.uri });
+                app.open_list(Source::Playlist {
+                    id: entry.id.into(),
+                    title: entry.name.into(),
+                    cover_url: entry.large_cover_url.into(),
+                });
             }
         });
 
         let app = self.clone();
         window.on_search(move |text, thorough| {
-            let ticket =
-                app.begin_list(ListKind::Search, format!("Results for \"{text}\"").into(), SharedString::new());
-            app.background(move |app| {
-                let result = app.api.search(&text, thorough, |tracks| app.add_songs(ticket, tracks));
-                app.end_list(ticket, result);
-            });
+            {
+                // What was typed on the way is not worth going back to.
+                let mut history = app.history.lock().unwrap();
+                history.pop_if(|last| matches!(last, Source::Search(..)));
+            }
+            app.open_list(Source::Search(text.into(), thorough));
         });
+
+        let app = self.clone();
+        window.on_go_back(move || app.go_back());
+
+        window.on_people_of(|packed| {
+            let people = api::unpack(&packed).into_iter().map(|a| Person { id: a.id.into(), name: a.name.into() });
+            Rc::new(VecModel::from_iter(people)).into()
+        });
+
+        let app = self.clone();
+        window.on_open_album(move |index| {
+            let Some(song) = app.window.unwrap().get_songs().row_data(index as usize) else { return };
+            app.open_album(song.album_id.into(), song.album.into(), song.uri.into());
+        });
+
+        let app = self.clone();
+        window.on_open_artist(move |index, person| {
+            // An album's own artists have no row.
+            let song = usize::try_from(index).ok().and_then(|i| app.window.unwrap().get_songs().row_data(i));
+            app.open_artist(person, song.map(|s| s.uri.into()).unwrap_or_default());
+        });
+
+        let app = self.clone();
+        window.on_open_playing_album(move || {
+            let window = app.window.unwrap();
+            app.open_album(String::new(), String::new(), window.get_track_uri().into());
+        });
+
+        let app = self.clone();
+        window.on_open_playing_artist(move |person| {
+            app.open_artist(person, app.window.unwrap().get_track_uri().into());
+        });
+
+        let app = self.clone();
+        window.on_show_shelves(move |uri| app.show_shelves(uri.into()));
+
+        let app = self.clone();
+        window.on_choose_shelf(move |shelf| app.choose_shelf(shelf));
 
         let app = self.clone();
         window.on_leave_search(move || {
             if app.window.unwrap().get_list_kind() == ListKind::Search {
-                let last = app.last_list.lock().unwrap().clone();
-                app.open_list(last);
+                app.go_back();
             }
         });
 
@@ -566,13 +637,23 @@ impl App {
             let Some(window) = app.window.upgrade() else { return };
             let songs = window.get_songs();
             let Some(song) = songs.row_data(index as usize) else { return };
+            match song.kind {
+                RowKind::Song => {}
+                RowKind::Album => return app.open_album(song.album_id.into(), song.title.into(), String::new()),
+                RowKind::Artist => {
+                    return app.open_artist(Person { id: song.uri, name: song.title }, String::new());
+                }
+                RowKind::Heading => return,
+            }
             if window.get_list_kind() == ListKind::Files {
                 return app.play_files(Some(&song.uri), false);
             }
             let context = window.get_list_uri();
             app.play(
-                if context.is_empty() {
-                    let uris = songs.iter().skip(index as usize).take(MAX_LOOSE_SONGS).map(|s| s.uri.into());
+                // Spotify cannot start an artist at a certain song.
+                if context.is_empty() || window.get_list_kind() == ListKind::Artist {
+                    let after = songs.iter().skip(index as usize).filter(|s| s.kind == RowKind::Song);
+                    let uris = after.take(MAX_LOOSE_SONGS).map(|s| s.uri.into());
                     Start::Tracks(uris.collect())
                 } else {
                     Start::Context { uri: context.into(), position: Some(song.position as usize) }
@@ -587,7 +668,7 @@ impl App {
             if window.get_list_kind() == ListKind::Files {
                 return app.play_files(None, shuffle);
             }
-            let mut songs: Vec<Song> = window.get_songs().iter().collect();
+            let mut songs: Vec<Song> = window.get_songs().iter().filter(|s| s.kind == RowKind::Song).collect();
             if shuffle {
                 mix(&mut songs);
             }
@@ -597,7 +678,8 @@ impl App {
                 app.play(Start::Tracks(songs.iter().take(MAX_LOOSE_SONGS).map(|s| s.uri.to_string()).collect()), false);
             } else {
                 // Without a first song Spotify did not list them, but it still plays them.
-                let position = songs.first().map(|song| song.position as usize);
+                let artist = window.get_list_kind() == ListKind::Artist;
+                let position = songs.first().filter(|_| !artist).map(|song| song.position as usize);
                 app.play(Start::Context { uri: context.into(), position }, shuffle);
             }
         });
@@ -620,6 +702,7 @@ impl App {
                         uri: p.uri.into(),
                         cover_url: p.cover_url.into(),
                         large_cover_url: p.large_cover_url.into(),
+                        editable: p.editable,
                         ..Default::default()
                     })
                     .collect();
@@ -631,24 +714,206 @@ impl App {
     }
 
     fn open_list(&self, source: Source) {
-        *self.last_list.lock().unwrap() = source.clone();
-        if source.files {
-            return self.open_files();
+        {
+            let mut history = self.history.lock().unwrap();
+            if history.last() != Some(&source) {
+                history.push(source);
+            }
+            if history.len() > MAX_HISTORY {
+                history.remove(0);
+            }
         }
-        let (kind, title) = match source.id {
-            Some(_) => (ListKind::Playlist, source.title),
-            None => (ListKind::Liked, "Liked songs".into()),
+        self.show_list();
+    }
+
+    fn go_back(&self) {
+        {
+            let mut history = self.history.lock().unwrap();
+            if history.len() < 2 {
+                return;
+            }
+            history.pop();
+        }
+        self.show_list();
+    }
+
+    /// Loads the last list of the history.
+    fn show_list(&self) {
+        let (source, can_go_back) = {
+            let history = self.history.lock().unwrap();
+            let Some(source) = history.last().cloned() else { return };
+            (source, history.len() > 1)
         };
-        let ticket = self.begin_list(kind, title, source.uri);
+        let typed = match &source {
+            Source::Search(text, _) => text.clone(),
+            _ => String::new(),
+        };
+        self.ui(move |w| {
+            w.set_can_go_back(can_go_back);
+            // The user may already have typed on.
+            if typed.is_empty() || w.get_search_text().is_empty() {
+                w.set_search_text(typed.into());
+            }
+        });
+        let none = String::new;
+        let ticket = match &source {
+            Source::Files => return self.open_files(),
+            Source::Liked => self.begin_list(ListKind::Liked, "Liked songs".into(), none(), none()),
+            Source::Playlist { id, title, cover_url } => {
+                let uri = format!("spotify:playlist:{id}");
+                self.begin_list(ListKind::Playlist, title.clone(), uri, cover_url.clone())
+            }
+            Source::Album { id, title } => {
+                self.begin_list(ListKind::Album, title.clone(), format!("spotify:album:{id}"), none())
+            }
+            Source::Artist { id, title } => {
+                self.begin_list(ListKind::Artist, title.clone(), format!("spotify:artist:{id}"), none())
+            }
+            Source::Search(text, _) => {
+                self.begin_list(ListKind::Search, format!("Results for \"{text}\""), none(), none())
+            }
+        };
         self.background(move |app| {
-            let result = app.api.tracks(source.id.as_deref(), |tracks| app.add_songs(ticket, tracks));
+            let songs = |tracks: Vec<Track>| app.add_songs(ticket, tracks.into_iter().map(Item::Song).collect());
+            let page = |header: Option<Header>, rows| {
+                if let Some(header) = header {
+                    app.set_header(ticket, header);
+                }
+                app.add_songs(ticket, rows)
+            };
+            let result = match &source {
+                Source::Files => Ok(()),
+                Source::Liked => app.api.tracks(None, songs),
+                Source::Playlist { id, .. } => app.api.tracks(Some(id), songs),
+                Source::Album { id, .. } => app.api.album(id, page),
+                Source::Artist { id, .. } => app.api.artist(id, page),
+                Source::Search(text, thorough) => app.api.search(text, *thorough, |rows| {
+                    let full = rows.iter().filter(|r| matches!(r, Item::Song(_))).count() == api::SEARCH_PAGE;
+                    let more = full && !thorough;
+                    app.when_open(ticket, move |w| w.set_more_found(more));
+                    app.add_songs(ticket, rows)
+                }),
+            };
             app.end_list(ticket, result);
+        });
+    }
+
+    /// Changes the window unless another list was opened in the meantime.
+    fn when_open(&self, ticket: u64, action: impl FnOnce(MainWindow) + Send + 'static) {
+        let latest = self.latest_list.clone();
+        self.ui(move |w| {
+            if latest.load(SeqCst) == ticket {
+                action(w);
+            }
+        });
+    }
+
+    fn set_header(&self, ticket: u64, header: Header) {
+        self.when_open(ticket, move |w| {
+            w.set_list_title(header.title.into());
+            w.set_list_cover_url(header.cover_url.into());
+            w.set_list_people(api::pack(&header.artists).into());
+            w.set_list_year(header.year.into());
+        });
+    }
+
+    /// Without an id, the album is looked up by one of its songs.
+    fn open_album(&self, id: String, title: String, song: String) {
+        if !id.is_empty() {
+            return self.open_list(Source::Album { id, title });
+        }
+        self.look_up(song, |track| {
+            let found = !track.album_id.is_empty();
+            found.then_some(Source::Album { id: track.album_id, title: track.album })
+        });
+    }
+
+    fn open_artist(&self, person: Person, song: String) {
+        if !person.id.is_empty() {
+            return self.open_list(Source::Artist { id: person.id.into(), title: person.name.into() });
+        }
+        let name = String::from(person.name);
+        self.look_up(song, move |track| {
+            let known = |a: &&Artist| !a.id.is_empty();
+            let named = track.artists.iter().filter(known).find(|a| a.name == name);
+            let artist = named.or(track.artists.iter().find(known))?.clone();
+            Some(Source::Artist { id: artist.id, title: artist.name })
+        });
+    }
+
+    /// Opens a page that belongs to a song, which has to be asked for first.
+    fn look_up(&self, song: String, page: impl FnOnce(Track) -> Option<Source> + Send + 'static) {
+        let before = self.latest_list.load(SeqCst);
+        self.background(move |app| {
+            let found = app.api.track(&song).and_then(|track| page(track).ok_or(ApiError::NotFound));
+            if app.latest_list.load(SeqCst) != before {
+                return;
+            }
+            match found {
+                Ok(source) => app.open_list(source),
+                Err(e) => app.report(e),
+            }
+        });
+    }
+
+    /// Opens the menu with the lists a song can be added to.
+    fn show_shelves(&self, uri: String) {
+        let window = self.window.unwrap();
+        let heading = Shelf { name: "Add to".into(), heading: true, ..Shelf::default() };
+        let liked = Shelf { name: "Liked songs".into(), ..Shelf::default() };
+        let playlists = window.get_playlists();
+        let own = playlists.iter().filter(|p| p.editable).map(|p| Shelf { id: p.id, name: p.name, ..Shelf::default() });
+        window.set_shelves(Rc::new(VecModel::from_iter([heading, liked].into_iter().chain(own))).into());
+        window.set_shelf_song(uri.as_str().into());
+        window.set_shelves_opened(window.get_shelves_opened() + 1);
+        // The mark follows as soon as Spotify answers.
+        self.background(move |app| {
+            if app.api.is_liked(&uri).unwrap_or(false) {
+                app.ui(move |w| {
+                    if w.get_shelf_song() == uri {
+                        let name = "Liked songs (click to remove)".into();
+                        w.get_shelves().set_row_data(1, Shelf { name, chosen: true, ..Shelf::default() });
+                    }
+                });
+            }
+        });
+    }
+
+    fn choose_shelf(&self, shelf: Shelf) {
+        let uri = String::from(self.window.unwrap().get_shelf_song());
+        let (id, name, remove) = (String::from(shelf.id), String::from(shelf.name), shelf.chosen);
+        self.background(move |app| {
+            let result = if id.is_empty() { app.api.like(&uri, !remove) } else { app.api.add_to_playlist(&id, &uri) };
+            if let Err(e) = result {
+                return app.report(e);
+            }
+            app.done(if remove { "Removed from Liked songs".into() } else { format!("Added to {name}") });
+            let open = app.history.lock().unwrap().last().cloned();
+            match open {
+                Some(Source::Liked) if remove => app.ui(move |w| remove_song(&w, &uri)),
+                Some(Source::Liked) if id.is_empty() => app.show_list(),
+                Some(Source::Playlist { id: open, .. }) if open == id => app.show_list(),
+                _ => {}
+            }
+        });
+    }
+
+    fn done(&self, text: String) {
+        self.ui(move |w| {
+            w.set_message(SharedString::new());
+            w.set_done(text.as_str().into());
+            let weak = w.as_weak();
+            slint::Timer::single_shot(DONE_TIME, move || {
+                if let Some(w) = weak.upgrade().filter(|w| w.get_done() == text) {
+                    w.set_done(SharedString::new());
+                }
+            });
         });
     }
 
     fn open_files(&self) {
         let folder = std::fs::read_to_string(&*self.folder_file).ok().map(PathBuf::from);
-        let ticket = self.begin_list(ListKind::Files, "Files".into(), SharedString::new());
+        let ticket = self.begin_list(ListKind::Files, "Files".into(), String::new(), String::new());
         let has_folder = folder.is_some();
         self.ui(move |w| w.set_has_folder(has_folder));
         self.background(move |app| {
@@ -667,7 +932,7 @@ impl App {
                         return false;
                     }
                     files.extend_from_slice(&found);
-                    app.add_songs(ticket, found.into_iter().map(|e| e.track).collect())
+                    app.add_songs(ticket, found.into_iter().map(|e| Item::Song(e.track)).collect())
                 })
             });
             app.end_list(ticket, result.map_err(ApiError::Other));
@@ -690,13 +955,13 @@ impl App {
             let Some(folder) = chosen else { return };
             let saved = folder.to_str().ok_or("its name has unusual characters".to_owned());
             match saved.and_then(|f| std::fs::write(&*app.folder_file, f).map_err(|e| e.to_string())) {
-                Ok(()) => app.open_list(Source { files: true, ..Source::default() }),
+                Ok(()) => app.open_list(Source::Files),
                 Err(e) => app.message(format!("Could not remember this folder: {e}")),
             }
         });
     }
 
-    fn begin_list(&self, kind: ListKind, title: SharedString, uri: SharedString) -> u64 {
+    fn begin_list(&self, kind: ListKind, title: String, uri: String, cover_url: String) -> u64 {
         let ticket = self.latest_list.fetch_add(1, SeqCst) + 1;
         self.ui(move |w| {
             // Search results stay until the new ones arrive, so typing does not flicker.
@@ -709,8 +974,12 @@ impl App {
             });
             w.set_list_kind(kind);
             w.set_has_list_cover(false);
-            w.set_list_title(title);
-            w.set_list_uri(uri);
+            w.set_list_title(title.into());
+            w.set_list_uri(uri.into());
+            w.set_list_cover_url(cover_url.into());
+            w.set_list_people(SharedString::new());
+            w.set_list_year(SharedString::new());
+            w.set_more_found(false);
             w.set_unlisted(false);
             w.set_loading(true);
             if w.get_page() == Page::Player {
@@ -722,7 +991,7 @@ impl App {
     }
 
     /// Returns false when another list was opened in the meantime.
-    fn add_songs(&self, ticket: u64, tracks: Vec<Track>) -> bool {
+    fn add_songs(&self, ticket: u64, rows: Vec<Item>) -> bool {
         let latest = self.latest_list.clone();
         if latest.load(SeqCst) != ticket {
             return false;
@@ -731,19 +1000,13 @@ impl App {
             if latest.load(SeqCst) != ticket {
                 return;
             }
-            let songs = tracks.into_iter().map(|t| Song {
-                title: t.title.into(),
-                artist: t.artist.into(),
-                length: clock(t.duration_ms).into(),
-                uri: t.uri.into(),
-                position: t.position as i32,
-                cover_url: t.cover_url.into(),
-                ..Default::default()
-            });
+            let count = rows.iter().filter(|r| matches!(r, Item::Song(_))).count() as i32;
+            let songs = rows.into_iter().map(Song::from);
             if GALLERY.with_borrow_mut(|g| std::mem::take(&mut g.outdated)) {
                 replace_songs(&w, songs.collect());
             } else if let Some(model) = w.get_songs().as_any().downcast_ref::<VecModel<Song>>() {
                 model.extend(songs);
+                w.set_songs_total(w.get_songs_total() + count);
             }
             w.invoke_view_changed();
         });
@@ -1088,7 +1351,7 @@ impl App {
         let weak = self.window.clone();
         window.window().on_close_requested(move || {
             let window = weak.unwrap();
-            if window.get_page() == Page::SignOut {
+            if window.get_page() == Page::SignOut || (window.get_page() == Page::SignIn && window.get_signed_in()) {
                 window.invoke_stay_signed_in();
             }
             if window.get_page() == Page::Player {
@@ -1242,10 +1505,59 @@ macro_rules! has_cover {
 }
 has_cover!(Song, PlaylistEntry);
 
+impl From<Item> for Song {
+    fn from(item: Item) -> Self {
+        match item {
+            Item::Song(t) => Song {
+                kind: RowKind::Song,
+                title: t.title.into(),
+                artist: t.artist.into(),
+                people: api::pack(&t.artists).into(),
+                album: t.album.into(),
+                album_id: t.album_id.into(),
+                length: clock(t.duration_ms).into(),
+                uri: t.uri.into(),
+                position: t.position as i32,
+                cover_url: t.cover_url.into(),
+                ..Default::default()
+            },
+            Item::Album(a) => Song {
+                kind: RowKind::Album,
+                title: a.name.into(),
+                artist: a.details.into(),
+                album_id: a.id.into(),
+                cover_url: a.cover_url.into(),
+                ..Default::default()
+            },
+            Item::Artist(a, cover_url) => Song {
+                kind: RowKind::Artist,
+                title: a.name.into(),
+                artist: "Artist".into(),
+                uri: a.id.into(),
+                cover_url: cover_url.into(),
+                ..Default::default()
+            },
+            Item::Heading(title) => Song { kind: RowKind::Heading, title: title.into(), ..Default::default() },
+        }
+    }
+}
+
+fn remove_song(window: &MainWindow, uri: &str) {
+    let songs = window.get_songs();
+    let Some(model) = songs.as_any().downcast_ref::<VecModel<Song>>() else { return };
+    if let Some(index) = model.iter().position(|s| s.uri == uri) {
+        model.remove(index);
+        window.set_songs_total(window.get_songs_total() - 1);
+        window.invoke_view_changed();
+    }
+}
+
 fn replace_songs(window: &MainWindow, songs: Vec<Song>) {
+    let count = songs.iter().filter(|s| s.kind == RowKind::Song).count() as i32;
     if let Some(model) = window.get_songs().as_any().downcast_ref::<VecModel<Song>>() {
         model.set_vec(songs);
     }
+    window.set_songs_total(count);
     GALLERY.with_borrow_mut(|g| g.songs = 0..0);
     window.set_list_number(window.get_list_number().wrapping_add(1));
 }
@@ -1275,10 +1587,9 @@ fn show_covers(window: &MainWindow, loader: &Loader) {
         let mut wanted = Vec::new();
 
         let entries = window.get_playlists();
-        let uri = window.get_list_uri();
-        let open = entries.iter().find(|p| !uri.is_empty() && p.uri == uri && !p.large_cover_url.is_empty());
-        if let Some(open) = open {
-            let cover = Cover { url: open.large_cover_url.into(), size: (LIST_COVER * scale).round() as u32 };
+        let url = window.get_list_cover_url();
+        if !url.is_empty() {
+            let cover = Cover { url: url.into(), size: (LIST_COVER * scale).round() as u32 };
             match cache.get(&cover) {
                 Some(image) => {
                     window.set_has_list_cover(image.is_some());
@@ -1378,6 +1689,7 @@ fn show(window: &MainWindow, state: &State) {
     window.set_track_title(state.title.as_str().into());
     window.set_track_uri(state.uri.as_str().into());
     window.set_artist(state.artist.as_str().into());
+    window.set_track_people(state.people.as_str().into());
     window.set_is_file(files::path_of(&state.uri).is_some());
     window.set_playing(state.playing);
     window.set_shuffle(state.shuffle);

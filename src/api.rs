@@ -14,19 +14,95 @@ const API: &str = "https://api.spotify.com/v1/";
 const TIMEOUT: Duration = Duration::from_secs(20);
 const LONGEST_WAIT: u64 = 15;
 /// Spotify allows ten search results per request for personal apps.
-const SEARCH_PAGE: usize = 10;
+pub const SEARCH_PAGE: usize = 10;
 const SEARCH_PAGES: usize = 3;
 const LIST_PAGE: usize = 50;
+/// Artists and albums shown above the songs that were found.
+const SEARCH_EXTRAS: usize = 2;
+/// Spotify lists ten releases of an artist per request; the newest come first.
+const RELEASE_PAGE: usize = 10;
+const RELEASE_PAGES: usize = 5;
 /// Pages of a long list that are asked for at the same time.
 const PARALLEL: usize = 4;
 /// Smallest widths that still look sharp in a list and above a list.
 const SMALL_COVER: u64 = 60;
 const LARGE_COVER: u64 = 200;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Artist {
+    /// Empty if Spotify did not say.
+    pub id: String,
+    pub name: String,
+}
+
+impl Artist {
+    pub fn new(uri: &str, name: &str) -> Self {
+        let id = uri.strip_prefix("spotify:artist:").filter(|id| plain(id)).unwrap_or_default();
+        // Tabs and line breaks separate packed artists.
+        Artist { id: id.to_owned(), name: name.replace(['\t', '\n'], " ") }
+    }
+}
+
+/// Puts artists into one text, which takes far less memory in long lists.
+pub fn pack(artists: &[Artist]) -> String {
+    artists.iter().map(|a| format!("{}\t{}", a.id, a.name)).collect::<Vec<_>>().join("\n")
+}
+
+pub fn unpack(packed: &str) -> Vec<Artist> {
+    let artist = |(id, name): (&str, &str)| Artist { id: id.to_owned(), name: name.to_owned() };
+    packed.split('\n').filter_map(|line| line.split_once('\t')).map(artist).collect()
+}
+
+pub fn names(artists: &[Artist]) -> String {
+    artists.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(", ")
+}
+
+/// IDs go into a URL path, so only plain ones are accepted.
+fn plain(id: &str) -> bool {
+    !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+fn checked(id: &str) -> Result<&str, ApiError> {
+    if plain(id) {
+        Ok(id)
+    } else {
+        Err(ApiError::NotFound)
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Album {
+    pub id: String,
+    pub name: String,
+    pub cover_url: String,
+    /// The kind of album, and who made it or when.
+    pub details: String,
+}
+
+/// One row of a list.
+pub enum Item {
+    Song(Track),
+    Album(Album),
+    Artist(Artist, String),
+    Heading(&'static str),
+}
+
+/// What is written above the songs of an album or artist.
+#[derive(Default)]
+pub struct Header {
+    pub title: String,
+    pub cover_url: String,
+    pub artists: Vec<Artist>,
+    pub year: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Track {
     pub title: String,
     pub artist: String,
+    pub artists: Vec<Artist>,
+    pub album: String,
+    pub album_id: String,
     pub uri: String,
     pub duration_ms: u64,
     /// Place in the full playlist, counting entries that cannot be shown.
@@ -41,6 +117,8 @@ pub struct Playlist {
     pub uri: String,
     pub cover_url: String,
     pub large_cover_url: String,
+    /// The user may add songs to it.
+    pub editable: bool,
 }
 
 pub enum Start {
@@ -57,6 +135,7 @@ enum Method {
     Get,
     Put,
     Post,
+    Delete,
 }
 
 #[derive(Debug)]
@@ -64,6 +143,8 @@ pub enum ApiError {
     SignedOut,
     NotFound,
     Forbidden(String),
+    /// The user signed in before Pebble asked for this permission.
+    NotPermitted,
     /// Spotify only lists the songs of the user's own playlists.
     NotListed,
     Other(String),
@@ -73,6 +154,9 @@ impl std::fmt::Display for ApiError {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         match self {
             ApiError::SignedOut => f.write_str("Please sign in to Spotify again."),
+            ApiError::NotPermitted => {
+                f.write_str("Spotify needs your permission first. Sign in once more, then add the song again.")
+            }
             ApiError::NotFound => f.write_str("Spotify could not find that."),
             ApiError::NotListed => f.write_str("Spotify only lists the songs of your own playlists."),
             ApiError::Forbidden(message) | ApiError::Other(message) => f.write_str(message),
@@ -190,6 +274,7 @@ impl Api {
             let query = query.iter().copied();
             let result = match method {
                 Method::Get => self.agent.get(url).query_pairs(query).header("Authorization", &bearer).call(),
+                Method::Delete => self.agent.delete(url).query_pairs(query).header("Authorization", &bearer).call(),
                 Method::Put | Method::Post => {
                     let request = if method == Method::Put { self.agent.put(url) } else { self.agent.post(url) };
                     request
@@ -226,17 +311,24 @@ impl Api {
                     let reply: Value = serde_json::from_str(&text).unwrap_or_default();
                     let reason = reply["error"]["message"].as_str().unwrap_or("no reason given");
                     let message = format!("Spotify said no ({status}): {reason}");
-                    return Err(if status == 403 { ApiError::Forbidden(message) } else { ApiError::Other(message) });
+                    return Err(match status {
+                        403 if reason.to_lowercase().contains("scope") => ApiError::NotPermitted,
+                        403 => ApiError::Forbidden(message),
+                        _ => ApiError::Other(message),
+                    });
                 }
             }
         }
     }
 
     pub fn playlists(&self) -> Result<Vec<Playlist>, ApiError> {
+        // Without an answer only shared playlists can be added to.
+        let me = self.call(&format!("{API}me"), &[], None).unwrap_or_default();
+        let me = me["id"].as_str().unwrap_or_default();
         let mut all = Vec::new();
         let mut page = self.call(&format!("{API}me/playlists"), &[("limit", "50")], None)?;
         loop {
-            all.extend(parse_playlists(&page));
+            all.extend(parse_playlists(&page, me));
             let Some(next) = page["next"].as_str().map(str::to_owned) else { return Ok(all) };
             page = self.call(&next, &[], None)?;
         }
@@ -272,22 +364,140 @@ impl Api {
         &self,
         text: &str,
         thorough: bool,
-        mut on_page: impl FnMut(Vec<Track>) -> bool,
+        mut on_page: impl FnMut(Vec<Item>) -> bool,
     ) -> Result<(), ApiError> {
         for page in 0..if thorough { SEARCH_PAGES } else { 1 } {
             let offset = page * SEARCH_PAGE;
+            let kinds = if page == 0 { "track,artist,album" } else { "track" };
             let reply = self.call(
                 &format!("{API}search"),
-                &[("q", text), ("type", "track"), ("limit", &SEARCH_PAGE.to_string()), ("offset", &offset.to_string())],
+                &[("q", text), ("type", kinds), ("limit", &SEARCH_PAGE.to_string()), ("offset", &offset.to_string())],
                 None,
             )?;
             let items = reply["tracks"]["items"].as_array().map(Vec::as_slice).unwrap_or_default();
-            let tracks = items.iter().enumerate().filter_map(|(i, t)| parse_track(t, offset + i)).collect();
-            if !on_page(tracks) || items.len() < SEARCH_PAGE {
+            let mut rows: Vec<_> =
+                list(&reply["artists"]["items"]).filter_map(parse_artist).take(SEARCH_EXTRAS).collect();
+            let albums = list(&reply["albums"]["items"]).filter_map(|a| parse_album(a, true));
+            rows.extend(albums.take(SEARCH_EXTRAS).map(Item::Album));
+            rows.extend(items.iter().enumerate().filter_map(|(i, t)| parse_track(t, offset + i)).map(Item::Song));
+            if !on_page(rows) || items.len() < SEARCH_PAGE {
                 break;
             }
         }
         Ok(())
+    }
+
+    /// Loads an album. The header comes with the first songs.
+    pub fn album(&self, id: &str, mut on_page: impl FnMut(Option<Header>, Vec<Item>) -> bool) -> Result<(), ApiError> {
+        let id = checked(id)?;
+        let album = self.call(&format!("{API}albums/{id}"), &[], None)?;
+        let cover = pick_image(&album["images"], SMALL_COVER);
+        // The songs of an album come without it.
+        let parse = |page: &Value, start: usize| -> Vec<Item> {
+            let songs = list(&page["items"]).enumerate().filter_map(|(i, t)| parse_track(t, start + i));
+            songs.map(|t| Item::Song(Track { cover_url: cover.clone(), ..t })).collect()
+        };
+        let header = Header {
+            title: text(&album["name"]),
+            cover_url: pick_image(&album["images"], LARGE_COVER),
+            artists: parse_artists(&album),
+            year: year(&album),
+        };
+        let mut wanted = on_page(Some(header), parse(&album["tracks"], 0));
+        let total = album["tracks"]["total"].as_u64().unwrap_or(0) as usize;
+        let mut seen = list(&album["tracks"]["items"]).count();
+        while wanted && seen > 0 && seen < total {
+            let query = [("limit", &*LIST_PAGE.to_string()), ("offset", &*seen.to_string())];
+            let page = self.call(&format!("{API}albums/{id}/tracks"), &query, None)?;
+            let count = list(&page["items"]).count();
+            if count == 0 {
+                break;
+            }
+            wanted = on_page(None, parse(&page, seen));
+            seen += count;
+        }
+        Ok(())
+    }
+
+    /// Loads an artist: the best known songs, then albums, then singles.
+    pub fn artist(&self, id: &str, mut on_page: impl FnMut(Option<Header>, Vec<Item>) -> bool) -> Result<(), ApiError> {
+        let id = checked(id)?;
+        let artist = self.call(&format!("{API}artists/{id}"), &[], None)?;
+        let name = text(&artist["name"]);
+        let cover_url = pick_image(&artist["images"], LARGE_COVER);
+        if !on_page(Some(Header { title: name.clone(), cover_url, ..Header::default() }), Vec::new()) {
+            return Ok(());
+        }
+        let songs = self.popular(id, &name)?;
+        if !songs.is_empty() {
+            let rows = std::iter::once(Item::Heading("Popular songs")).chain(songs.into_iter().map(Item::Song));
+            if !on_page(None, rows.collect()) {
+                return Ok(());
+            }
+        }
+        for (group, heading) in [("album", "Albums"), ("single", "Singles and EPs")] {
+            for page in 0..RELEASE_PAGES {
+                let reply = self.call(
+                    &format!("{API}artists/{id}/albums"),
+                    &[
+                        ("include_groups", group),
+                        ("limit", &RELEASE_PAGE.to_string()),
+                        ("offset", &(page * RELEASE_PAGE).to_string()),
+                    ],
+                    None,
+                )?;
+                let count = list(&reply["items"]).count();
+                let mut rows: Vec<_> =
+                    list(&reply["items"]).filter_map(|a| parse_album(a, false)).map(Item::Album).collect();
+                if page == 0 && !rows.is_empty() {
+                    rows.insert(0, Item::Heading(heading));
+                }
+                if !on_page(None, rows) {
+                    return Ok(());
+                }
+                if count < RELEASE_PAGE {
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Spotify does not give every app its own list of an artist's popular
+    /// songs. A search finds much the same.
+    fn popular(&self, id: &str, name: &str) -> Result<Vec<Track>, ApiError> {
+        match self.call(&format!("{API}artists/{id}/top-tracks"), &[], None) {
+            Ok(reply) => return Ok(list(&reply["tracks"]).filter_map(|t| parse_track(t, 0)).collect()),
+            Err(ApiError::Forbidden(_) | ApiError::NotFound) => {}
+            Err(e) => return Err(e),
+        }
+        let query = format!("artist:\"{}\"", name.replace('"', " "));
+        let limit = SEARCH_PAGE.to_string();
+        let reply = self.call(&format!("{API}search"), &[("q", &query), ("type", "track"), ("limit", &limit)], None)?;
+        let songs = list(&reply["tracks"]["items"]).filter_map(|t| parse_track(t, 0));
+        // Others may have the same name.
+        Ok(songs.filter(|t| t.artists.iter().any(|a| a.id == id)).collect())
+    }
+
+    /// Looks up a song, for its album and artists.
+    pub fn track(&self, uri: &str) -> Result<Track, ApiError> {
+        let id = uri.strip_prefix("spotify:track:").filter(|id| plain(id)).ok_or(ApiError::NotFound)?;
+        parse_track(&self.call(&format!("{API}tracks/{id}"), &[], None)?, 0).ok_or(ApiError::NotFound)
+    }
+
+    pub fn is_liked(&self, uri: &str) -> Result<bool, ApiError> {
+        Ok(self.call(&format!("{API}me/library/contains"), &[("uris", uri)], None)?[0] == true)
+    }
+
+    pub fn like(&self, uri: &str, like: bool) -> Result<(), ApiError> {
+        let method = if like { Method::Put } else { Method::Delete };
+        self.send(method, &format!("{API}me/library"), &[("uris", uri)], None).map(drop)
+    }
+
+    /// Adds a song to the end of a playlist.
+    pub fn add_to_playlist(&self, playlist: &str, uri: &str) -> Result<(), ApiError> {
+        let url = format!("{API}playlists/{}/items", checked(playlist)?);
+        self.send(Method::Post, &url, &[], Some(&json!({"uris": [uri]}))).map(drop)
     }
 
     /// The devices Spotify can play on right now.
@@ -390,8 +600,45 @@ fn play_body(start: &Start) -> Value {
     }
 }
 
-fn parse_playlists(page: &Value) -> Vec<Playlist> {
-    let text = |v: &Value| v.as_str().unwrap_or_default().to_owned();
+fn text(value: &Value) -> String {
+    value.as_str().unwrap_or_default().to_owned()
+}
+
+fn list(value: &Value) -> impl Iterator<Item = &Value> {
+    value.as_array().into_iter().flatten()
+}
+
+fn year(album: &Value) -> String {
+    album["release_date"].as_str().unwrap_or_default().chars().take(4).collect()
+}
+
+fn parse_artists(of: &Value) -> Vec<Artist> {
+    let artist = |a: &Value| Some(Artist::new(a["uri"].as_str().unwrap_or_default(), a["name"].as_str()?));
+    list(&of["artists"]).filter_map(artist).collect()
+}
+
+fn parse_artist(artist: &Value) -> Option<Item> {
+    let found = Artist::new(artist["uri"].as_str()?, artist["name"].as_str()?);
+    (!found.id.is_empty()).then(|| Item::Artist(found, pick_image(&artist["images"], SMALL_COVER)))
+}
+
+fn parse_album(album: &Value, by: bool) -> Option<Album> {
+    let id = album["id"].as_str().filter(|id| plain(id))?;
+    let kind = match album["album_type"].as_str() {
+        Some("single") => "Single",
+        Some("compilation") => "Compilation",
+        _ => "Album",
+    };
+    let more = if by { names(&parse_artists(album)) } else { year(album) };
+    Some(Album {
+        id: id.to_owned(),
+        name: text(&album["name"]),
+        cover_url: pick_image(&album["images"], SMALL_COVER),
+        details: if more.is_empty() { kind.to_owned() } else { format!("{kind} \u{b7} {more}") },
+    })
+}
+
+fn parse_playlists(page: &Value, me: &str) -> Vec<Playlist> {
     page["items"]
         .as_array()
         .into_iter()
@@ -402,9 +649,9 @@ fn parse_playlists(page: &Value) -> Vec<Playlist> {
             uri: text(&p["uri"]),
             cover_url: pick_image(&p["images"], SMALL_COVER),
             large_cover_url: pick_image(&p["images"], LARGE_COVER),
+            editable: p["collaborative"] == true || (!me.is_empty() && p["owner"]["id"] == me),
         })
-        // IDs go into a URL path, so only plain ones are accepted.
-        .filter(|p| !p.id.is_empty() && p.id.bytes().all(|b| b.is_ascii_alphanumeric()))
+        .filter(|p| plain(&p.id))
         .collect()
 }
 
@@ -469,6 +716,7 @@ fn parse_player(player: &Value) -> Option<(Device, State)> {
     };
     if let Some(track) = parse_track(item, 0) {
         state.uri = track.uri;
+        state.people = pack(&track.artists);
         state.artist = track.artist;
         state.cover_url = track.cover_url;
     }
@@ -477,11 +725,13 @@ fn parse_player(player: &Value) -> Option<(Device, State)> {
 
 fn parse_track(track: &Value, position: usize) -> Option<Track> {
     let uri = track["uri"].as_str().filter(|uri| uri.starts_with("spotify:track:"))?;
-    let artists: Vec<_> =
-        track["artists"].as_array().into_iter().flatten().filter_map(|a| a["name"].as_str()).collect();
+    let artists = parse_artists(track);
     Some(Track {
         title: track["name"].as_str().unwrap_or_default().to_owned(),
-        artist: artists.join(", "),
+        artist: names(&artists),
+        artists,
+        album: text(&track["album"]["name"]),
+        album_id: track["album"]["id"].as_str().filter(|id| plain(id)).unwrap_or_default().to_owned(),
         uri: uri.to_owned(),
         duration_ms: track["duration_ms"].as_u64().unwrap_or(0),
         position,
@@ -611,11 +861,35 @@ mod tests {
     #[test]
     fn drops_playlists_with_unusable_ids() {
         let page = json!({"items": [
-            {"id": "abc123", "name": "Good", "uri": "spotify:playlist:abc123"},
+            {"id": "abc123", "name": "Good", "uri": "spotify:playlist:abc123", "owner": {"id": "me"}},
+            {"id": "def", "name": "Shared", "uri": "x", "owner": {"id": "you"}, "collaborative": true},
+            {"id": "ghi", "name": "Theirs", "uri": "x", "owner": {"id": "you"}},
             {"id": "../me", "name": "Bad", "uri": "x"}, null
         ]});
-        let names: Vec<_> = parse_playlists(&page).into_iter().map(|p| p.name).collect();
-        assert_eq!(names, ["Good"]);
+        let editable = |me| parse_playlists(&page, me).into_iter().map(|p| (p.name, p.editable)).collect::<Vec<_>>();
+        let expected = |mine| [("Good".into(), mine), ("Shared".into(), true), ("Theirs".into(), false)];
+        assert_eq!(editable("me"), expected(true));
+        assert_eq!(editable(""), expected(false));
+    }
+
+    #[test]
+    fn packs_artists_with_commas_in_their_names() {
+        let artists =
+            [Artist::new("spotify:artist:a1", "Tyler, The Creator"), Artist::new("spotify:artist:../me", "B\tC")];
+        assert_eq!((artists[1].id.as_str(), artists[1].name.as_str()), ("", "B C"));
+        assert_eq!(unpack(&pack(&artists)), artists);
+        assert_eq!(names(&artists), "Tyler, The Creator, B C");
+        assert!(unpack("").is_empty());
+    }
+
+    #[test]
+    fn reads_albums() {
+        let mut album = json!({"id": "a1", "name": "N", "album_type": "single", "release_date": "1998-03-10",
+            "artists": [{"name": "A", "uri": "spotify:artist:x"}]});
+        assert_eq!(parse_album(&album, false).unwrap().details, "Single \u{b7} 1998");
+        assert_eq!(parse_album(&album, true).unwrap().details, "Single \u{b7} A");
+        album["id"] = json!("../me");
+        assert_eq!(parse_album(&album, true), None);
     }
 
     #[test]

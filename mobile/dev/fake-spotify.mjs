@@ -10,13 +10,22 @@ const ARTISTS = ['Mira Lund', 'The Tin Foxes', 'Okra', 'Juno Pale', 'Harbour Lig
 const HUES = [262, 18, 200, 334, 150, 44, 226, 0, 285, 100];
 const PAGE_LIMIT = { search: 10 };
 
+const artist = (n) => ({ id: `artist${n}`, uri: `spotify:artist:artist${n}`, name: ARTISTS[n] });
+const images = (hue, origin) => [640, 300, 64].map((width) => ({ width, url: `${origin}/fake/cover/${hue}/${width}.svg` }));
+// Every tenth song is on the same album, and an album belongs to one artist.
+const makeAlbum = (n, origin) => ({
+  id: `album${n}`, uri: `spotify:album:album${n}`, name: `${THINGS[n]} ${WORDS[(n * 5) % 12]}`, album_type: n % 3 === 2 ? 'single' : 'album',
+  release_date: `${1990 + n}-04-01`, artists: [artist(n % 7)], images: images(n, origin),
+});
+const albumSongs = (n) => Array.from({ length: n === 0 ? 60 : 12 }, (_, i) => i * 10 + n);
+
 const makeTrack = (i, origin) => ({
   type: 'track',
   uri: `spotify:track:demo${i}`,
   name: `${WORDS[i % 12]} ${THINGS[(i * 7) % 11]}${i % 9 === 4 ? ' (Live at the Old Observatory, Remastered)' : ''}`,
   duration_ms: 95_000 + ((i * 37_411) % 200_000),
-  artists: [{ name: ARTISTS[i % 7] }, ...(i % 5 === 2 ? [{ name: ARTISTS[(i + 3) % 7] }] : [])],
-  album: { images: [640, 300, 64].map((width) => ({ width, url: `${origin}/fake/cover/${i % 10}/${width}.svg` })) },
+  artists: [artist(i % 7), ...(i % 5 === 2 ? [artist((i + 3) % 7)] : [])],
+  album: makeAlbum(i % 10, origin),
 });
 
 const PLAYLISTS = [
@@ -34,6 +43,9 @@ export function fakeSpotify() {
   const computer = { id: 'computer', name: 'Pebble', type: 'Computer' };
   const player = { device: null, uris: [], context: null, index: 0, playing: false, position: 0, at: 0, shuffle: false, repeat: 'off', volume: { computer: 65 } };
   const faults = { status: 0, count: 0 };
+  const liked = new Set();
+  const added = {}; // songs added to playlists
+  let readOnly = false; // signed in without permission to change anything
 
   const trackOf = (uri, origin) => makeTrack(Number(uri.replace(/\D/g, '')), origin);
   const now = () => (player.playing ? player.position + Date.now() - player.at : player.position);
@@ -67,7 +79,9 @@ export function fakeSpotify() {
 
   const listUris = (id) => {
     const at = PLAYLISTS.findIndex(([name]) => name === id);
-    return Array.from({ length: PLAYLISTS[at]?.[2] ?? 0 }, (_, i) => `spotify:track:demo${at * 31 + i}`);
+    if (id.startsWith('album')) return albumSongs(Number(id.slice(5))).map((i) => `spotify:track:demo${i}`);
+    if (id.startsWith('artist')) return Array.from({ length: 10 }, (_, i) => `spotify:track:demo${Number(id.slice(6)) + i * 7}`);
+    return [...Array.from({ length: PLAYLISTS[at]?.[2] ?? 0 }, (_, i) => `spotify:track:demo${at * 31 + i}`), ...(added[id] ?? [])];
   };
 
   /** Answers a request to the Web API with `[status, body]`. */
@@ -78,10 +92,38 @@ export function fakeSpotify() {
       return [200, { items: items(offset, Math.min(offset + Number(query.get('limit')), total)), total }];
     };
     const range = (from, to, make) => Array.from({ length: Math.max(to - from, 0) }, (_, i) => make(from + i));
+    const change = /^me\/library$|^playlists\/(\w+)\/items$/.exec(path);
+    if (method !== 'GET' && change) {
+      if (readOnly) return [403, { error: { message: 'Insufficient client scope' } }];
+      if (change[1]) {
+        (added[change[1]] ??= []).push(...body.uris);
+        return [201, { snapshot_id: 'x' }];
+      }
+      for (const uri of query.get('uris').split(',')) if (method === 'PUT') liked.add(uri); else liked.delete(uri);
+      return [200];
+    }
     if (method === 'GET') {
+      if (path === 'me') return [200, { id: 'me' }];
+      if (path === 'me/library/contains') return [200, query.get('uris').split(',').map((uri) => liked.has(uri))];
+      const [, kind, which, part] = /^(tracks|albums|artists)\/[a-z]+(\d+)(?:\/([a-z-]+))?$/.exec(path) ?? [];
+      const n = Number(which);
+      if (kind === 'tracks') return [200, makeTrack(n, origin)];
+      if (kind === 'albums') {
+        const songs = albumSongs(n);
+        const bare = (from, to) => songs.slice(from, to).map((i) => ({ ...makeTrack(i, origin), album: undefined }));
+        if (part === 'tracks') return page(bare, songs.length, 50);
+        return [200, { ...makeAlbum(n, origin), tracks: { items: bare(0, 50), total: songs.length } }];
+      }
+      // Like Spotify for personal apps, without an artist's top songs.
+      if (part === 'top-tracks') return [403, { error: { message: 'Forbidden' } }];
+      if (part === 'albums') {
+        const releases = range(0, 10, (i) => makeAlbum(i, origin)).filter((a) => a.artists[0].id === `artist${n}` && a.album_type === query.get('include_groups'));
+        return page((from, to) => releases.slice(from, to), releases.length, 10);
+      }
+      if (kind === 'artists') return [200, { ...artist(n), images: images(n, origin) }];
       if (path === 'me/playlists') {
         const items = PLAYLISTS.map(([id, name], i) => ({
-          id, name, uri: `spotify:playlist:${id}`, images: id === 'empty' ? null : [{ url: `${origin}/fake/cover/${(i + 3) % 10}/300.svg`, width: null }],
+          id, name, uri: `spotify:playlist:${id}`, owner: { id: id === 'foreign' ? 'you' : 'me' }, images: id === 'empty' ? null : [{ url: `${origin}/fake/cover/${(i + 3) % 10}/300.svg`, width: null }],
         }));
         return [200, { items, next: null }];
       }
@@ -95,9 +137,15 @@ export function fakeSpotify() {
       }
       if (path === 'search') {
         const words = query.get('q').toLowerCase();
-        const found = range(0, 300, (i) => makeTrack(i, origin)).filter((t) => t.name.toLowerCase().includes(words));
+        const by = /^artist:"(.*)"$/.exec(words)?.[1];
+        const found = range(0, 300, (i) => makeTrack(i, origin)).filter((t) => (by ? t.artists[0].name.toLowerCase() === by : t.name.toLowerCase().includes(words)));
+        const matches = (thing) => thing.name.toLowerCase().includes(words);
+        const others = query.get('type') !== 'track' && {
+          artists: { items: ARTISTS.map((_, i) => ({ ...artist(i), images: images(i, origin) })).filter(matches) },
+          albums: { items: range(0, 10, (i) => makeAlbum(i, origin)).filter(matches) },
+        };
         const [status, reply] = page((from, to) => found.slice(from, to), found.length, PAGE_LIMIT.search);
-        return [status, status === 200 ? { tracks: reply } : reply];
+        return [status, status === 200 ? { tracks: reply, ...others } : reply];
       }
       const devices = [computer, ...(phone ? [{ id: phone.id, name: phone.name, type: 'Computer' }] : [])].map((d) => ({
         ...d, is_active: d.id === player.device, is_restricted: false, volume_percent: player.volume[d.id] ?? 100, supports_volume: true,
@@ -203,6 +251,7 @@ export function fakeSpotify() {
     // For tests: the next answers fail with this status; or look at the player.
     if (path === 'fail') return send(200, Object.assign(faults, { status: Number(searchParams.get('status')), count: Number(searchParams.get('count') ?? 1) }));
     if (path === 'revoke') return send(200, { refresh: (refresh = 'revoked'), access: ++access });
+    if (path === 'readonly') return send(200, { readOnly: (readOnly = searchParams.get('on') === '1') });
     if (path === 'look') return send(200, { ...player, now: now(), phone: phone?.id });
     const [, cover, size] = /^cover\/(\d+)\/(\d+)\.svg$/.exec(path) ?? [];
     if (cover) return send(200, drawCover(HUES[cover], size), 'image/svg+xml');

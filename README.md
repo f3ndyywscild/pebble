@@ -10,6 +10,8 @@ servers of ours, no tracking: Pebble only talks to Spotify.
 (The songs, playlists and covers in the pictures are made up.)
 
 - Liked songs, playlists and search
+- On Windows also pages for albums and artists: click an album or an artist beside
+  any song. The + adds a song to your liked songs or to one of your playlists
 - On Windows a choice of where to play (the button beside the volume): speakers,
   headphones, or Spotify on another device, which Pebble then controls
 - On Windows also your own music files, in a section of their own (see below)
@@ -105,7 +107,8 @@ Windows when you play them.
 
 Your password never passes through Pebble: you sign in on Spotify's page in your
 browser. Pebble asks Spotify for permission to read your playlists and liked
-songs and to see and control what plays. The phone app also asks for your email
+songs and to see and control what plays. On Windows it also asks to change them,
+and only does so when you add or remove a song. The phone app also asks for your email
 address and subscription type, because Spotify's Web Playback SDK demands it;
 Pebble itself never reads them.
 

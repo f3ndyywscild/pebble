@@ -1,5 +1,5 @@
 import { ListView, Palette } from "std-widgets.slint";
-import { Bar, Cover, Field, IconButton, Option, Row, TextButton, Theme } from "widgets.slint";
+import { Bar, Cover, Field, IconButton, Link as TextLink, Option, People, Person, Row, TextButton, Theme } from "widgets.slint";
 export { Theme }
 
 // A place in the window; the radius is for its corners.
@@ -18,9 +18,16 @@ export struct Backdrop {
     playlists-end: image,
 }
 
+export enum RowKind { song, album, artist, heading }
+
 export struct Song {
+    kind: RowKind,
     title: string,
     artist: string,
+    // The artists with their addresses, see pack() in src/api.rs.
+    people: string,
+    album: string,
+    album-id: string,
     length: string,
     uri: string,
     // Place in the full playlist, which can hold entries that are not shown.
@@ -36,12 +43,14 @@ export struct PlaylistEntry {
     uri: string,
     cover-url: string,
     large-cover-url: string,
+    // The user may add songs to it.
+    editable: bool,
     cover: image,
     has-cover: bool,
 }
 
 export enum Page { sign-in, key, pair, player, sign-out }
-export enum ListKind { liked, playlist, search, files }
+export enum ListKind { liked, playlist, search, files, album, artist }
 export enum Link { dashboard, soloist-key, current-song }
 
 component Heading inherits Text {
@@ -72,6 +81,8 @@ component Setup inherits Rectangle {
     in property <bool> busy;
     in property <string> message;
     in property <string> saved-client-id;
+    // The user is signed in, but asked to do it again.
+    in property <bool> optional;
     callback sign-in(string);
     callback install(string);
     callback change-key();
@@ -87,7 +98,7 @@ component Setup inherits Rectangle {
                 width: 460px;
                 spacing: 12px;
 
-                if root.page != Page.sign-out: Body {
+                if root.page != Page.sign-out && !(root.page == Page.sign-in && root.optional): Body {
                     text: root.page == Page.sign-in ? "Step 1 of 3" : root.page == Page.key ? "Step 2 of 3" : "Step 3 of 3";
                 }
 
@@ -108,6 +119,7 @@ component Setup inherits Rectangle {
                             primary: true;
                             clicked => { root.sign-in(client-id.text); }
                         }
+                        if root.optional: TextButton { text: "Not now"; clicked => { root.stay-signed-in(); } }
                         TextButton { text: "Open dashboard"; clicked => { root.open-link(Link.dashboard); } }
                     }
                 }
@@ -168,6 +180,15 @@ component Setup inherits Rectangle {
     }
 }
 
+// Where a song can be added. Without an id, the liked songs.
+export struct Shelf {
+    id: string,
+    name: string,
+    // The song is in there already.
+    chosen: bool,
+    heading: bool,
+}
+
 // Something to play on. Without an id, whatever Windows uses.
 export struct SoundOutput {
     id: string,
@@ -194,6 +215,10 @@ component PlayerBar inherits Rectangle {
     in property <string> track-title;
     in property <string> track-uri;
     in property <string> artist;
+    in property <[Person]> people;
+    callback open-album();
+    callback open-person(Person);
+    callback add(Point);
     in property <image> cover;
     in property <bool> has-cover;
     in property <bool> playing;
@@ -221,15 +246,16 @@ component PlayerBar inherits Rectangle {
         spacing: 16px;
 
         HorizontalLayout {
-            width: 230px;
+            width: 262px;
             spacing: 12px;
+            property <bool> on-spotify: root.track-uri != "" && !root.is-file;
             Cover {
                 width: 60px;
                 height: 60px;
                 border-radius: 12px;
                 source: root.cover;
                 loaded: root.has-cover;
-                property <bool> on-spotify: root.track-uri != "" && !root.is-file;
+                property <bool> on-spotify: parent.on-spotify;
                 accessible-role: button;
                 accessible-enabled: self.on-spotify;
                 accessible-label: "Open this song in Spotify";
@@ -243,18 +269,41 @@ component PlayerBar inherits Rectangle {
             VerticalLayout {
                 alignment: center;
                 spacing: 2px;
-                Text {
+                horizontal-stretch: 1;
+                if parent.on-spotify: HorizontalLayout {
+                    alignment: start;
+                    TextLink {
+                        text: root.track-title;
+                        font-size: 14px;
+                        font-weight: 600;
+                        color: Theme.text;
+                        clicked => { root.open-album(); }
+                    }
+                }
+                if !parent.on-spotify: Text {
                     text: root.track-title != "" ? root.track-title : "Nothing playing";
                     font-size: 14px;
                     font-weight: 600;
                     color: Theme.text;
                     overflow: elide;
                 }
-                Text {
+                if root.notice == "" && parent.on-spotify && root.people.length > 0: People {
+                    people: root.people;
+                    chosen(person) => { root.open-person(person); }
+                }
+                if root.notice != "" || !parent.on-spotify || root.people.length == 0: Text {
                     text: root.notice != "" ? root.notice : root.track-title != "" ? root.artist : "Pick a song to start";
                     font-size: 12px;
                     color: root.notice != "" ? Theme.warning : Theme.muted;
                     overflow: elide;
+                }
+            }
+            if self.on-spotify: VerticalLayout {
+                alignment: center;
+                IconButton {
+                    icon: "\u{e710}";
+                    label: "Add to a playlist or Liked songs";
+                    clicked => { root.add(self.absolute-position); }
                 }
             }
         }
@@ -437,6 +486,19 @@ export component MainWindow inherits Window {
     in property <string> list-title;
     // Spotify address of the open playlist; empty for liked songs and search.
     in property <string> list-uri;
+    in property <string> list-cover-url;
+    // For albums: who made it, and when.
+    in property <string> list-people;
+    in property <string> list-year;
+    // Songs in the list, without other rows.
+    in property <int> songs-total;
+    // Enter finds more than these.
+    in property <bool> more-found;
+    // Says for a moment what was just done.
+    in property <string> done;
+    in property <bool> can-go-back;
+    in-out property <string> search-text;
+    in property <bool> signed-in;
     in property <image> list-cover;
     in property <bool> has-list-cover;
     // Changes with every new list, so the view can go back to the top.
@@ -458,6 +520,7 @@ export component MainWindow inherits Window {
     in property <string> track-title;
     in property <string> track-uri;
     in property <string> artist;
+    in property <string> track-people;
     in property <image> cover;
     in property <bool> has-cover;
     in property <bool> playing;
@@ -487,6 +550,22 @@ export component MainWindow inherits Window {
     // The value says whether to shuffle.
     callback play-all(bool);
     callback view-changed();
+    callback go-back();
+    callback open-album(int);
+    // The row, and which of its artists.
+    callback open-artist(int, Person);
+    callback open-playing-album();
+    callback open-playing-artist(Person);
+    pure callback people-of(string) -> [Person];
+
+    // The menu that adds a song to a list.
+    in property <[Shelf]> shelves;
+    in property <string> shelf-song;
+    property <Point> shelves-at;
+    in-out property <int> shelves-opened;
+    changed shelves-opened => { shelves-menu.show(); }
+    callback show-shelves(string);
+    callback choose-shelf(Shelf);
 
     callback toggle-play();
     callback next();
@@ -527,7 +606,38 @@ export component MainWindow inherits Window {
         amount: root.blend;
     }
 
+    shelves-menu := PopupWindow {
+        close-policy: close-on-click-outside;
+        x: min(root.shelves-at.x, root.width - self.width - 10px);
+        y: min(root.shelves-at.y, root.height - self.height - 10px);
+        width: 280px;
+        height: min(root.shelves.length, 9) * 38px + 12px;
+        Rectangle {
+            border-radius: 14px;
+            border-width: 1px;
+            border-color: Theme.track;
+            background: Theme.background;
+            accessible-role: list;
+            accessible-label: "Add to";
+            ListView {
+                x: 6px;
+                y: 6px;
+                width: parent.width - 12px;
+                height: parent.height - 12px;
+                for shelf in root.shelves: Option {
+                    height: 38px;
+                    title: shelf.name;
+                    heading: shelf.heading;
+                    chosen: shelf.chosen;
+                    // In this order: closing ends this row, and its name with it.
+                    clicked => { root.choose-shelf(shelf); shelves-menu.close(); }
+                }
+            }
+        }
+    }
+
     if root.page != Page.player: Setup {
+        optional: root.signed-in;
         page: root.page;
         busy: root.busy;
         message: root.message;
@@ -545,6 +655,7 @@ export component MainWindow inherits Window {
         key-pressed(event) => {
             // The second letter is the same key on a Russian keyboard.
             if (event.modifiers.control && (event.text == "f" || event.text == "\u{430}")) { search-box.focus(); return accept; }
+            if (event.text == Key.LeftArrow && event.modifiers.alt && root.can-go-back) { root.go-back(); return accept; }
             if (!root.ready) { return reject; }
             if (event.text == " ") { root.toggle-play(); return accept; }
             if (event.text == Key.RightArrow && event.modifiers.control) { root.next(); return accept; }
@@ -575,6 +686,7 @@ export component MainWindow inherits Window {
                     HorizontalLayout {
                         spacing: 4px;
                         search-box := Field {
+                            text <=> root.search-text;
                             horizontal-stretch: 1;
                             placeholder: "Search Spotify";
                             icon: "\u{e721}";
@@ -646,13 +758,17 @@ export component MainWindow inherits Window {
                         height: root.list-kind == ListKind.search ? 44px : 104px;
                         padding-left: 6px;
                         spacing: 18px;
+                        if root.can-go-back: VerticalLayout {
+                            alignment: center;
+                            IconButton { icon: "\u{e72b}"; label: "Back"; clicked => { root.go-back(); } }
+                        }
                         if root.list-kind != ListKind.search: Cover {
                             width: 104px;
                             height: 104px;
                             border-radius: 14px;
                             source: root.list-cover;
-                            loaded: root.list-kind == ListKind.playlist && root.has-list-cover;
-                            icon: root.list-kind == ListKind.liked ? "\u{eb52}" : root.list-kind == ListKind.files ? "\u{e8b7}" : "\u{e90b}";
+                            loaded: root.has-list-cover;
+                            icon: root.list-kind == ListKind.liked ? "\u{eb52}" : root.list-kind == ListKind.files ? "\u{e8b7}" : root.list-kind == ListKind.artist ? "\u{e77b}" : "\u{e90b}";
                         }
                         VerticalLayout {
                             horizontal-stretch: 1;
@@ -665,11 +781,25 @@ export component MainWindow inherits Window {
                                 color: Theme.text;
                                 overflow: elide;
                             }
-                            Text {
-                                text: root.message != "" ? root.message : root.loading ? "Loading..." : root.unlisted || (root.list-kind == ListKind.files && !root.has-folder) ? "" : root.songs.length == 1 ? "1 song" : root.songs.length + " songs";
-                                font-size: 13px;
-                                color: root.message != "" ? Theme.warning : Theme.muted;
-                                overflow: elide;
+                            HorizontalLayout {
+                                property <string> count: root.songs-total == 1 ? "1 song" : root.songs-total + " songs";
+                                property <bool> plain: root.message == "" && root.done == "" && !root.loading;
+                                if self.plain && root.list-kind == ListKind.album: People {
+                                    font-size: 13px;
+                                    people: root.people-of(root.list-people);
+                                    chosen(person) => { root.open-artist(-1, person); }
+                                }
+                                Text {
+                                    horizontal-stretch: 1;
+                                    text: root.message != "" ? root.message : root.done != "" ? root.done : root.loading ? "Loading..."
+                                        : root.unlisted || (root.list-kind == ListKind.files && !root.has-folder) ? ""
+                                        : root.list-kind == ListKind.artist ? "Artist"
+                                        : root.list-kind == ListKind.album ? " \u{b7} " + (root.list-year != "" ? root.list-year + " \u{b7} " : "") + parent.count
+                                        : root.more-found ? parent.count + ". Press Enter for more" : parent.count;
+                                    font-size: 13px;
+                                    color: root.message != "" ? Theme.warning : Theme.muted;
+                                    overflow: elide;
+                                }
                             }
                             if root.list-kind != ListKind.search: HorizontalLayout {
                                 padding-top: 10px;
@@ -703,16 +833,34 @@ export component MainWindow inherits Window {
                         changed first => { self.update(); }
                         changed count => { self.update(); }
                         changed list-number => { self.content-y = 0; }
-                        for song[i] in root.songs: Row {
+                        for song[i] in root.songs: Rectangle {
                             height: 56px;
-                            plays: true;
-                            cover: song.cover;
-                            has-cover: song.has-cover;
-                            title: song.title;
-                            details: song.artist;
-                            length-text: song.length;
-                            active: song.uri == root.track-uri;
-                            chosen => { root.play-song(i); }
+                            if song.kind == RowKind.heading: Text {
+                                x: 6px;
+                                y: parent.height - self.height - 8px;
+                                text: song.title;
+                                font-size: 16px;
+                                font-weight: 600;
+                                color: Theme.text;
+                            }
+                            if song.kind != RowKind.heading: Row {
+                                property <bool> is-song: song.kind == RowKind.song;
+                                plays: self.is-song;
+                                icon: song.kind == RowKind.artist ? "\u{e77b}" : "\u{ec4f}";
+                                cover: song.cover;
+                                has-cover: song.has-cover;
+                                title: song.title;
+                                details: song.artist;
+                                people: root.people-of(song.people);
+                                album: song.album;
+                                addable: self.is-song && root.list-kind != ListKind.files;
+                                length-text: song.length;
+                                active: self.is-song && song.uri == root.track-uri;
+                                chosen => { root.play-song(i); }
+                                person-chosen(person) => { root.open-artist(i, person); }
+                                album-chosen => { root.open-album(i); }
+                                add(at) => { root.shelves-at = at; root.show-shelves(song.uri); }
+                            }
                         }
                     }
                 }
@@ -729,6 +877,10 @@ export component MainWindow inherits Window {
                 track-title: root.track-title;
                 track-uri: root.track-uri;
                 artist: root.artist;
+                people: root.people-of(root.track-people);
+                open-album => { root.open-playing-album(); }
+                open-person(person) => { root.open-playing-artist(person); }
+                add(at) => { root.shelves-at = at; root.show-shelves(root.track-uri); }
                 cover: root.cover;
                 has-cover: root.has-cover;
                 playing: root.playing;

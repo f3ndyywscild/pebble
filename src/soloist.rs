@@ -1,5 +1,6 @@
 //! Client for the local WebSocket API of Spotify Soloist.
 
+use crate::api::{self, Artist};
 use serde_json::{json, Value};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
@@ -32,6 +33,8 @@ pub struct State {
     pub playing: bool,
     pub title: String,
     pub artist: String,
+    /// The same artists one by one, see `api::pack`.
+    pub people: String,
     pub cover_url: String,
     pub duration_ms: u64,
     pub position_ms: u64,
@@ -103,13 +106,17 @@ impl State {
         self.uri = item["uri"].as_str().unwrap_or_default().to_owned();
         let info = &item["decorations"];
         self.title = info["identity"]["name"].as_str().unwrap_or_default().to_owned();
-        self.artist = info["creators"]
+        let artists: Vec<_> = info["creators"]
             .as_array()
             .into_iter()
             .flatten()
-            .filter_map(|c| c["entity"]["decorations"]["identity"]["name"].as_str())
-            .collect::<Vec<_>>()
-            .join(", ");
+            .filter_map(|c| {
+                let name = c["entity"]["decorations"]["identity"]["name"].as_str()?;
+                Some(Artist::new(c["entity"]["uri"].as_str().unwrap_or_default(), name))
+            })
+            .collect();
+        self.artist = api::names(&artists);
+        self.people = api::pack(&artists);
         self.duration_ms = info["playback"]["duration_ms"].as_u64().unwrap_or(0);
         self.cover_url = pick_cover(&info["visual_identity"]["cover"]);
     }

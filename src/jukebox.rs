@@ -388,6 +388,7 @@ mod tests {
             duration_ms: 0,
             position: i,
             cover_url: String::new(),
+            ..Track::default()
         };
         (0..count).map(track).collect()
     }
