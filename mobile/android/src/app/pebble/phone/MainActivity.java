@@ -65,10 +65,7 @@ public final class MainActivity extends Activity {
         frame = new FrameLayout(this);
         setContentView(frame);
         drawBehindSystemBars();
-        frame.setOnApplyWindowInsetsListener((view, all) -> {
-            measureInsets(all);
-            return all;
-        });
+        frame.setOnApplyWindowInsetsListener((view, all) -> measureInsets(all));
         openPage();
     }
 
@@ -315,9 +312,13 @@ public final class MainActivity extends Activity {
         }
     }
 
-    /** Tells the page how much the system bars cover, and moves it above the keyboard. */
+    /**
+     * Tells the page how much the system bars cover, and moves it above the
+     * keyboard. Returns what is left for the web view, which would otherwise
+     * make room for the keyboard a second time.
+     */
     @SuppressWarnings("deprecation")
-    private void measureInsets(WindowInsets all) {
+    private WindowInsets measureInsets(WindowInsets all) {
         int left, top, right, bottom, keyboard;
         if (Build.VERSION.SDK_INT >= 30) {
             Insets bars = all.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
@@ -343,6 +344,14 @@ public final class MainActivity extends Activity {
             throw new IllegalStateException(impossible);
         }
         send(insets);
+        if (Build.VERSION.SDK_INT < 30) return all.replaceSystemWindowInsets(left, top, right, keyboard > 0 ? 0 : bottom);
+        WindowInsets.Builder rest = new WindowInsets.Builder(all).setInsets(WindowInsets.Type.ime(), Insets.NONE);
+        if (keyboard > 0) {
+            // The keyboard's room includes that of the navigation bar.
+            Insets bars = all.getInsets(WindowInsets.Type.navigationBars());
+            rest.setInsets(WindowInsets.Type.navigationBars(), Insets.of(bars.left, bars.top, bars.right, 0));
+        }
+        return rest.build();
     }
 
     /** Rows have a fixed height, so very large text is held back a little. */
