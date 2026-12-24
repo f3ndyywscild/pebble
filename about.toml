@@ -1,0 +1,20 @@
+# For THIRD-PARTY-NOTICES.txt:
+#   cargo about generate about.hbs -o THIRD-PARTY-NOTICES.txt
+targets = ["x86_64-pc-windows-msvc"]
+ignore-build-dependencies = true
+ignore-dev-dependencies = true
+private = { ignore = true }
+accepted = [
+    "MIT",
+    "Apache-2.0",
+    "LicenseRef-Slint-Royalty-free-2.0",
+    "0BSD",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CC0-1.0",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "Unicode-3.0",
+    "Zlib",
+]
