@@ -14,7 +14,9 @@ $cargo = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROF
 # last match wins; the C compiler builds the cryptography.
 $oldRust, $oldC = $env:CARGO_ENCODED_RUSTFLAGS, $env:CFLAGS
 $env:CFLAGS = "/experimental:deterministic /pathmap:$env:USERPROFILE=home"
+# A new Windows does not have Microsoft's C runtime, so the program contains it.
 $env:CARGO_ENCODED_RUSTFLAGS = @(
+    '-Ctarget-feature=+crt-static'
     "--remap-path-prefix=$PSScriptRoot=pebble"
     "--remap-path-prefix=$target=target"
     "--remap-path-prefix=$cargo=cargo"
