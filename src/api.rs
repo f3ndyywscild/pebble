@@ -3,6 +3,7 @@
 use crate::auth::{self, AuthError, Tokens};
 use crate::remote::Device;
 use crate::soloist::{now_ms, Command, Repeat, State};
+use crate::store::{Saved, Store};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -12,7 +13,10 @@ use std::time::{Duration, Instant};
 
 const API: &str = "https://api.spotify.com/v1/";
 const TIMEOUT: Duration = Duration::from_secs(20);
+/// Seconds that Pebble waits by itself when Spotify asks for it.
 const LONGEST_WAIT: u64 = 15;
+/// No wait is taken seriously that is longer than this many seconds.
+const LONGEST_BLOCK: u64 = 7 * 24 * 3600;
 /// Spotify allows ten search results per request for personal apps.
 pub const SEARCH_PAGE: usize = 10;
 const SEARCH_PAGES: usize = 3;
@@ -22,8 +26,19 @@ const SEARCH_EXTRAS: usize = 2;
 /// Spotify lists ten releases of an artist per request; the newest come first.
 const RELEASE_PAGE: usize = 10;
 const RELEASE_PAGES: usize = 5;
-/// Pages of a long list that are asked for at the same time.
-const PARALLEL: usize = 4;
+/// Pages of a long list that are asked for at the same time, and the time
+/// between two of them: Spotify dislikes bursts.
+const PARALLEL: usize = 2;
+const PAGE_PAUSE: Duration = Duration::from_millis(200);
+/// How long a saved list is trusted before Spotify is asked what changed.
+const LIST_FRESH: Duration = Duration::from_secs(2 * 60);
+const ARTIST_FRESH: Duration = Duration::from_secs(24 * 3600);
+/// So many songs in a row prove that a saved list goes on as before.
+const PROOF: usize = 10;
+/// How often a list is loaded anew when it changes meanwhile.
+const RESTARTS: usize = 2;
+/// How many searches are remembered until Pebble ends.
+const SEARCHES: usize = 20;
 /// Smallest widths that still look sharp in a list and above a list.
 const SMALL_COVER: u64 = 60;
 const LARGE_COVER: u64 = 200;
@@ -58,7 +73,7 @@ pub fn names(artists: &[Artist]) -> String {
 }
 
 /// IDs go into a URL path, so only plain ones are accepted.
-fn plain(id: &str) -> bool {
+pub fn plain(id: &str) -> bool {
     !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric())
 }
 
@@ -80,15 +95,26 @@ pub struct Album {
 }
 
 /// One row of a list.
+#[derive(Clone, Debug, PartialEq)]
 pub enum Item {
     Song(Track),
     Album(Album),
     Artist(Artist, String),
-    Heading(&'static str),
+    Heading(String),
+    Playlist(Playlist),
+}
+
+impl Item {
+    fn song(&self) -> Option<&Track> {
+        match self {
+            Item::Song(track) => Some(track),
+            _ => None,
+        }
+    }
 }
 
 /// What is written above the songs of an album or artist.
-#[derive(Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Header {
     pub title: String,
     pub cover_url: String,
@@ -147,6 +173,10 @@ pub enum ApiError {
     NotPermitted,
     /// Spotify only lists the songs of the user's own playlists.
     NotListed,
+    /// Spotify answers no more requests of this kind for so many seconds.
+    Busy(u64),
+    /// The list became another one while its pages were loading.
+    Changed,
     Other(String),
 }
 
@@ -158,9 +188,23 @@ impl std::fmt::Display for ApiError {
                 f.write_str("Spotify needs your permission first. Sign in once more, then add the song again.")
             }
             ApiError::NotFound => f.write_str("Spotify could not find that."),
+            ApiError::Changed => f.write_str("The list keeps changing. Open it again in a moment."),
             ApiError::NotListed => f.write_str("Spotify only lists the songs of your own playlists."),
+            ApiError::Busy(seconds) => {
+                write!(f, "Spotify's limit for requests is reached. Try again in {}.", about(*seconds))
+            }
             ApiError::Forbidden(message) | ApiError::Other(message) => f.write_str(message),
         }
+    }
+}
+
+/// A length of time in words.
+fn about(seconds: u64) -> String {
+    match seconds {
+        0..=90 => "a minute".into(),
+        91..=5400 => format!("{} minutes", seconds.div_ceil(60)),
+        5401..=129_600 => format!("about {} hours", (seconds + 1800) / 3600),
+        _ => format!("about {} days", (seconds + 43_200) / 86_400),
     }
 }
 
@@ -169,6 +213,20 @@ pub struct Api {
     client_file: PathBuf,
     client_id: Mutex<String>,
     tokens: Mutex<Option<Tokens>>,
+    store: Store,
+    /// The kinds of requests that Spotify does not answer for now, and until
+    /// when. Asking all the same would only make it worse, so this is on disk.
+    blocked: Mutex<BTreeMap<String, u64>>,
+    blocked_file: PathBuf,
+    next_page: Mutex<Instant>,
+    searches: Mutex<Vec<(String, bool, Vec<Item>)>>,
+    /// Where Spotify knows this computer's player.
+    here: Mutex<Option<String>>,
+    /// Counts the changes Pebble made to saved lists. Holding it keeps them
+    /// from being written by somebody else.
+    edits: Mutex<u64>,
+    /// Spotify refused to name the popular songs of artists.
+    no_top_tracks: AtomicBool,
 }
 
 impl Api {
@@ -191,6 +249,14 @@ impl Api {
             client_file,
             client_id: Mutex::new(client_id),
             tokens: Mutex::new(None),
+            store: Store::new(folder.join("lists")),
+            blocked: Mutex::new(read_blocked(&folder.join("limits.json"))),
+            blocked_file: folder.join("limits.json"),
+            next_page: Mutex::new(Instant::now()),
+            searches: Mutex::default(),
+            here: Mutex::default(),
+            edits: Mutex::default(),
+            no_top_tracks: AtomicBool::new(false),
         }
     }
 
@@ -216,9 +282,25 @@ impl Api {
             let _ = std::fs::create_dir_all(folder);
         }
         std::fs::write(&self.client_file, client_id).map_err(|e| format!("Could not save: {e}"))?;
-        *self.client_id.lock().unwrap() = client_id.to_owned();
+        let old = std::mem::replace(&mut *self.client_id.lock().unwrap(), client_id.to_owned());
         *current = Some(tokens);
+        drop(current);
+        if old != client_id {
+            self.blocked.lock().unwrap().clear();
+            let _ = std::fs::remove_file(&self.blocked_file);
+        }
+        // The lists of somebody else must not show up.
+        let owner = self.store.owner();
+        if owner.is_none() || self.me().ok() != owner {
+            self.forget_lists()?;
+        }
         Ok(())
+    }
+
+    fn forget_lists(&self) -> Result<(), String> {
+        self.searches.lock().unwrap().clear();
+        *self.here.lock().unwrap() = None;
+        self.store.forget()
     }
 
     /// Forgets the sign-in. Holding the lock lets a refresh that is under way
@@ -226,7 +308,7 @@ impl Api {
     pub fn sign_out(&self) -> Result<(), String> {
         let mut tokens = self.tokens.lock().unwrap();
         *tokens = None;
-        forget_refresh()
+        forget_refresh().and(self.forget_lists())
     }
 
     /// Holding the lock while refreshing keeps parallel calls from doing it twice.
@@ -266,6 +348,10 @@ impl Api {
         if !url.starts_with(API) {
             return Err(ApiError::Other("Spotify sent an unexpected link".into()));
         }
+        let kind = kind(method, url);
+        if let Some(seconds) = self.blocked_for(&kind) {
+            return Err(ApiError::Busy(seconds));
+        }
         let mut rejected: Option<String> = None;
         let mut waits = 0;
         loop {
@@ -301,7 +387,8 @@ impl Api {
                         .and_then(|v| v.to_str().ok()?.parse::<u64>().ok())
                         .unwrap_or(2);
                     if wait > LONGEST_WAIT || waits == 2 {
-                        return Err(ApiError::Other(format!("Spotify asks to wait {wait} seconds")));
+                        self.block(kind, wait);
+                        return Err(ApiError::Busy(wait));
                     }
                     waits += 1;
                     std::thread::sleep(Duration::from_secs(wait + 1));
@@ -321,41 +408,217 @@ impl Api {
         }
     }
 
-    pub fn playlists(&self) -> Result<Vec<Playlist>, ApiError> {
-        // Without an answer only shared playlists can be added to.
-        let me = self.call(&format!("{API}me"), &[], None).unwrap_or_default();
-        let me = me["id"].as_str().unwrap_or_default();
-        let mut all = Vec::new();
-        let mut page = self.call(&format!("{API}me/playlists"), &[("limit", "50")], None)?;
-        loop {
-            all.extend(parse_playlists(&page, me));
-            let Some(next) = page["next"].as_str().map(str::to_owned) else { return Ok(all) };
-            page = self.call(&next, &[], None)?;
+    fn blocked_for(&self, kind: &str) -> Option<u64> {
+        let until = *self.blocked.lock().unwrap().get(kind)?;
+        until.checked_sub(now_ms() / 1000).filter(|left| (1..=LONGEST_BLOCK).contains(left))
+    }
+
+    fn block(&self, kind: String, seconds: u64) {
+        let mut blocked = self.blocked.lock().unwrap();
+        let now = now_ms() / 1000;
+        blocked.retain(|_, until| *until > now);
+        blocked.insert(kind, now + seconds);
+        let _ = std::fs::write(&self.blocked_file, json!(*blocked).to_string());
+    }
+
+    /// Waits for the turn of one more page of a long list.
+    fn take_turn(&self) {
+        let turn = {
+            let mut next = self.next_page.lock().unwrap();
+            let turn = (*next).max(Instant::now());
+            *next = turn + PAGE_PAUSE;
+            turn
+        };
+        std::thread::sleep(turn.saturating_duration_since(Instant::now()));
+    }
+
+    /// Who is signed in.
+    fn me(&self) -> Result<String, ApiError> {
+        let age = self.store.age();
+        let me = text(&self.call(&format!("{API}me"), &[], None)?["id"]);
+        self.store.set_owner(age, &me);
+        Ok(me)
+    }
+
+    /// Hands over the saved playlists, then Spotify's if they are different.
+    pub fn playlists(&self, mut show: impl FnMut(Vec<Playlist>)) -> Result<(), ApiError> {
+        const NAME: &str = "playlists";
+        let unpack = |rows: &[Item]| {
+            let playlist = |row: &Item| if let Item::Playlist(p) = row { Some(p.clone()) } else { None };
+            rows.iter().filter_map(playlist).collect::<Vec<_>>()
+        };
+        let age = self.store.age();
+        let old = self.store.read(NAME);
+        if let Some(old) = &old {
+            show(unpack(&old.rows));
+            if self.is_fresh(NAME, LIST_FRESH) {
+                return Ok(());
+            }
+        }
+        let load = || {
+            // Without an answer only shared playlists can be added to.
+            let me = self.store.owner().or_else(|| self.me().ok()).unwrap_or_default();
+            let mut rows = Vec::new();
+            let mut page = self.call(&format!("{API}me/playlists"), &[("limit", "50")], None)?;
+            loop {
+                rows.extend(parse_playlists(&page, &me).into_iter().map(Item::Playlist));
+                let Some(next) = page["next"].as_str().map(str::to_owned) else { return Ok(rows) };
+                page = self.call(&next, &[], None)?;
+            }
+        };
+        match load() {
+            Ok(rows) if old.as_ref().is_some_and(|old| old.rows == rows) => self.store.touch(NAME),
+            Ok(rows) => {
+                show(unpack(&rows));
+                self.store.write(NAME, age, &Saved { rows, ..Saved::default() });
+            }
+            Err(ApiError::Busy(_)) if old.is_some() => {}
+            Err(e) => return Err(e),
+        }
+        Ok(())
+    }
+
+    fn is_fresh(&self, name: &str, limit: Duration) -> bool {
+        self.store.checked(name).is_some_and(|age| age < limit)
+    }
+
+    /// Loads a playlist, or the liked songs for `None`: first what is saved,
+    /// then what Spotify has to add. `show` gets songs, and whether they replace
+    /// all earlier ones. It returns false to stop early.
+    pub fn tracks(
+        &self,
+        playlist: Option<&str>,
+        mut show: impl FnMut(Vec<Item>, bool) -> bool,
+    ) -> Result<(), ApiError> {
+        let (url, name) = match playlist {
+            Some(id) => (format!("{API}playlists/{}/items", checked(id)?), format!("playlist-{id}")),
+            None => (format!("{API}me/tracks"), "liked".to_owned()),
+        };
+        let age = self.store.age();
+        let old = self.store.read(&name);
+        if let Some(old) = &old {
+            if !show(old.rows.clone(), true) || (old.complete() && self.is_fresh(&name, LIST_FRESH)) {
+                return Ok(());
+            }
+        }
+        let edits = *self.edits.lock().unwrap();
+        let mut new = Saved::default();
+        let mut result = self.update(playlist, &url, old.as_ref(), &mut new, &mut show);
+        for _ in 0..RESTARTS {
+            if !matches!(result, Err(ApiError::Changed)) {
+                break;
+            }
+            let mut so_far = old.clone().unwrap_or(std::mem::take(&mut new));
+            if playlist.is_some() {
+                // Nothing of it can be trusted.
+                so_far.version.clear();
+            }
+            new = Saved::default();
+            result = self.update(playlist, &url, Some(&so_far), &mut new, &mut show);
+        }
+        let changes = self.edits.lock().unwrap();
+        let better = match &old {
+            Some(old) if new.rows == old.rows && new.total == old.total && new.version == old.version => {
+                if result.is_ok() && new.complete() {
+                    self.store.touch(&name);
+                }
+                false
+            }
+            // Part of a list is worth keeping: next time the rest will do.
+            Some(old) => new.complete() || (!old.complete() && new.seen > old.seen),
+            None => true,
+        };
+        if better && (new.total > 0 || result.is_ok()) {
+            self.store.write(&name, age, &new);
+        }
+        if *changes != edits {
+            // This may or may not contain what the user just added or removed.
+            self.store.doubt(&name);
+        }
+        drop(changes);
+        match result {
+            // What is on screen is all there is for now.
+            Err(ApiError::Busy(_)) if old.is_some_and(|old| old.complete()) => Ok(()),
+            other => other,
         }
     }
 
-    /// Loads a playlist, or the liked songs for `None`, page by page.
-    /// `on_page` returns false to stop early.
-    pub fn tracks(&self, playlist: Option<&str>, mut on_page: impl FnMut(Vec<Track>) -> bool) -> Result<(), ApiError> {
-        let url = match playlist {
-            Some(id) => format!("{API}playlists/{id}/items"),
-            None => format!("{API}me/tracks"),
-        };
-        let limit = LIST_PAGE.to_string();
-        let load = |page: usize| {
-            let start = page * LIST_PAGE;
-            let reply = self.call(&url, &[("limit", &limit), ("offset", &start.to_string())], None)?;
-            let items = reply["items"].as_array().map(Vec::as_slice).unwrap_or_default();
-            Ok((parse_items(items, start), reply["total"].as_u64().unwrap_or(0) as usize))
-        };
-        let (first, total) = load(0).map_err(|e| match e {
+    /// Fills `new` with what Spotify has, using as much as possible of `old`,
+    /// which is on screen already.
+    fn update(
+        &self,
+        playlist: Option<&str>,
+        url: &str,
+        old: Option<&Saved>,
+        new: &mut Saved,
+        show: &mut impl FnMut(Vec<Item>, bool) -> bool,
+    ) -> Result<(), ApiError> {
+        let not_listed = |e| match e {
             ApiError::Forbidden(_) | ApiError::NotFound if playlist.is_some() => ApiError::NotListed,
             other => other,
-        })?;
-        if !on_page(first) {
-            return Ok(());
+        };
+        if let Some(id) = playlist {
+            let about = self.call(&format!("{API}playlists/{id}"), &[("fields", "snapshot_id")], None);
+            new.version = text(&about.map_err(not_listed)?["snapshot_id"]);
+            if let Some(old) = old.filter(|old| !new.version.is_empty() && old.version == new.version) {
+                *new = old.clone();
+            }
         }
-        in_order(1..total.div_ceil(LIST_PAGE), |page| load(page).map(|(tracks, _)| tracks), on_page)
+        // Liked songs only come and go, but the songs of a playlist can move.
+        let mut to_join = old.filter(|_| playlist.is_none());
+        // While the old list is on screen, it stays until the new one is ready.
+        let mut hidden = old.is_some() && new.seen == 0;
+        let load = |start: usize| {
+            let query = [("limit", &*LIST_PAGE.to_string()), ("offset", &*start.to_string())];
+            let reply = self.call(url, &query, None)?;
+            let items = reply["items"].as_array().map(Vec::as_slice).unwrap_or_default();
+            let songs: Vec<_> = parse_items(items, start).into_iter().map(Item::Song).collect();
+            Ok((songs, reply["total"].as_u64().unwrap_or(0) as usize))
+        };
+        let mut add = |new: &mut Saved, page: Vec<Item>| {
+            new.seen = (new.seen + LIST_PAGE).min(new.total);
+            new.rows.extend(page.iter().cloned());
+            let joined = to_join.take_if(|old| join(new, old)).is_some();
+            let wanted = if joined || (hidden && new.complete()) {
+                hidden = false;
+                old.is_some_and(|old| old.rows == new.rows) || show(new.rows.clone(), true)
+            } else {
+                hidden || show(page, false)
+            };
+            match (wanted, joined) {
+                (false, _) => Next::Nothing,
+                (_, true) => Next::Rest,
+                _ => Next::Page,
+            }
+        };
+        if new.seen == 0 {
+            let (page, total) = load(0).map_err(not_listed)?;
+            new.total = total;
+            if add(new, page) == Next::Nothing {
+                return Ok(());
+            }
+        }
+        while !new.complete() {
+            let start = new.seen;
+            let total = new.total;
+            let more = |page: usize| {
+                self.take_turn();
+                // Another total means that the places have shifted.
+                match load(start + page * LIST_PAGE)? {
+                    (songs, now) if now == total => Ok(songs),
+                    _ => Err(ApiError::Changed),
+                }
+            };
+            let mut next = Next::Page;
+            in_order(0..(new.total - start).div_ceil(LIST_PAGE), more, |page| {
+                next = add(new, page);
+                next == Next::Page
+            })?;
+            if next == Next::Nothing {
+                break;
+            }
+        }
+        Ok(())
     }
 
     /// Asks for more results only when `thorough`, to go easy on Spotify's
@@ -366,6 +629,14 @@ impl Api {
         thorough: bool,
         mut on_page: impl FnMut(Vec<Item>) -> bool,
     ) -> Result<(), ApiError> {
+        let known = |(old, all, _): &(String, bool, Vec<Item>)| old == text && *all == thorough;
+        let found = self.searches.lock().unwrap().iter().find(|s| known(s)).map(|(_, _, rows)| rows.clone());
+        if let Some(rows) = found {
+            on_page(rows);
+            return Ok(());
+        }
+        let age = self.store.age();
+        let mut all = Vec::new();
         for page in 0..if thorough { SEARCH_PAGES } else { 1 } {
             let offset = page * SEARCH_PAGE;
             let kinds = if page == 0 { "track,artist,album" } else { "track" };
@@ -380,16 +651,75 @@ impl Api {
             let albums = list(&reply["albums"]["items"]).filter_map(|a| parse_album(a, true));
             rows.extend(albums.take(SEARCH_EXTRAS).map(Item::Album));
             rows.extend(items.iter().enumerate().filter_map(|(i, t)| parse_track(t, offset + i)).map(Item::Song));
-            if !on_page(rows) || items.len() < SEARCH_PAGE {
+            all.extend(rows.iter().cloned());
+            if !on_page(rows) {
+                return Ok(());
+            }
+            if items.len() < SEARCH_PAGE {
                 break;
             }
+        }
+        let mut searches = self.searches.lock().unwrap();
+        if self.store.age() == age {
+            searches.truncate(SEARCHES - 1);
+            searches.insert(0, (text.to_owned(), thorough, all));
         }
         Ok(())
     }
 
-    /// Loads an album. The header comes with the first songs.
-    pub fn album(&self, id: &str, mut on_page: impl FnMut(Option<Header>, Vec<Item>) -> bool) -> Result<(), ApiError> {
+    /// Loads the page of an album or artist, or hands over the saved one if it
+    /// is not too old. The header comes with the first rows.
+    fn page(
+        &self,
+        name: String,
+        fresh: impl Fn(&str) -> bool,
+        mut show: impl FnMut(Option<Header>, Vec<Item>) -> bool,
+        load: impl FnOnce(&mut dyn FnMut(Option<Header>, Vec<Item>) -> bool) -> Result<(), ApiError>,
+    ) -> Result<(), ApiError> {
+        let age = self.store.age();
+        if fresh(&name) {
+            if let Some(old) = self.store.read(&name) {
+                show(Some(old.header), old.rows);
+                return Ok(());
+            }
+        }
+        let mut new = Saved::default();
+        let mut wanted = true;
+        let result = load(&mut |header, rows| {
+            if let Some(header) = &header {
+                new.header.clone_from(header);
+            }
+            new.rows.extend(rows.iter().cloned());
+            wanted = show(header, rows);
+            wanted
+        });
+        match result {
+            // An old page is better than none.
+            Err(ApiError::Busy(_)) if new.rows.is_empty() => {
+                let Some(old) = self.store.read(&name) else { return result };
+                show(Some(old.header), old.rows);
+                return Ok(());
+            }
+            Ok(()) if wanted => self.store.write(&name, age, &new),
+            _ => {}
+        }
+        result
+    }
+
+    /// Albums do not change, so a saved one will always do.
+    pub fn album(&self, id: &str, show: impl FnMut(Option<Header>, Vec<Item>) -> bool) -> Result<(), ApiError> {
         let id = checked(id)?;
+        self.page(format!("album-{id}"), |_| true, show, |on_page| self.load_album(id, on_page))
+    }
+
+    /// An artist: the best known songs, then albums, then singles.
+    pub fn artist(&self, id: &str, show: impl FnMut(Option<Header>, Vec<Item>) -> bool) -> Result<(), ApiError> {
+        let id = checked(id)?;
+        let fresh = |name: &str| self.is_fresh(name, ARTIST_FRESH);
+        self.page(format!("artist-{id}"), fresh, show, |on_page| self.load_artist(id, on_page))
+    }
+
+    fn load_album(&self, id: &str, on_page: &mut dyn FnMut(Option<Header>, Vec<Item>) -> bool) -> Result<(), ApiError> {
         let album = self.call(&format!("{API}albums/{id}"), &[], None)?;
         let cover = pick_image(&album["images"], SMALL_COVER);
         // The songs of an album come without it.
@@ -419,9 +749,11 @@ impl Api {
         Ok(())
     }
 
-    /// Loads an artist: the best known songs, then albums, then singles.
-    pub fn artist(&self, id: &str, mut on_page: impl FnMut(Option<Header>, Vec<Item>) -> bool) -> Result<(), ApiError> {
-        let id = checked(id)?;
+    fn load_artist(
+        &self,
+        id: &str,
+        on_page: &mut dyn FnMut(Option<Header>, Vec<Item>) -> bool,
+    ) -> Result<(), ApiError> {
         let artist = self.call(&format!("{API}artists/{id}"), &[], None)?;
         let name = text(&artist["name"]);
         let cover_url = pick_image(&artist["images"], LARGE_COVER);
@@ -430,7 +762,7 @@ impl Api {
         }
         let songs = self.popular(id, &name)?;
         if !songs.is_empty() {
-            let rows = std::iter::once(Item::Heading("Popular songs")).chain(songs.into_iter().map(Item::Song));
+            let rows = std::iter::once(Item::Heading("Popular songs".into())).chain(songs.into_iter().map(Item::Song));
             if !on_page(None, rows.collect()) {
                 return Ok(());
             }
@@ -450,7 +782,7 @@ impl Api {
                 let mut rows: Vec<_> =
                     list(&reply["items"]).filter_map(|a| parse_album(a, false)).map(Item::Album).collect();
                 if page == 0 && !rows.is_empty() {
-                    rows.insert(0, Item::Heading(heading));
+                    rows.insert(0, Item::Heading(heading.into()));
                 }
                 if !on_page(None, rows) {
                     return Ok(());
@@ -466,10 +798,13 @@ impl Api {
     /// Spotify does not give every app its own list of an artist's popular
     /// songs. A search finds much the same.
     fn popular(&self, id: &str, name: &str) -> Result<Vec<Track>, ApiError> {
-        match self.call(&format!("{API}artists/{id}/top-tracks"), &[], None) {
-            Ok(reply) => return Ok(list(&reply["tracks"]).filter_map(|t| parse_track(t, 0)).collect()),
-            Err(ApiError::Forbidden(_) | ApiError::NotFound) => {}
-            Err(e) => return Err(e),
+        if !self.no_top_tracks.load(SeqCst) {
+            match self.call(&format!("{API}artists/{id}/top-tracks"), &[], None) {
+                Ok(reply) => return Ok(list(&reply["tracks"]).filter_map(|t| parse_track(t, 0)).collect()),
+                Err(ApiError::Forbidden(_)) => self.no_top_tracks.store(true, SeqCst),
+                Err(ApiError::NotFound) => {}
+                Err(e) => return Err(e),
+            }
         }
         let query = format!("artist:\"{}\"", name.replace('"', " "));
         let limit = SEARCH_PAGE.to_string();
@@ -491,13 +826,63 @@ impl Api {
 
     pub fn like(&self, uri: &str, like: bool) -> Result<(), ApiError> {
         let method = if like { Method::Put } else { Method::Delete };
-        self.send(method, &format!("{API}me/library"), &[("uris", uri)], None).map(drop)
+        self.send(method, &format!("{API}me/library"), &[("uris", uri)], None)?;
+        self.edit("liked", |list| {
+            if like {
+                return false;
+            }
+            let Some(index) = list.rows.iter().position(|r| r.song().is_some_and(|t| t.uri == uri)) else {
+                return false;
+            };
+            list.rows.remove(index);
+            for row in &mut list.rows[index..] {
+                if let Item::Song(track) = row {
+                    track.position -= 1;
+                }
+            }
+            list.total -= 1;
+            list.seen -= 1;
+            true
+        });
+        Ok(())
+    }
+
+    /// Changes a saved list the way Pebble changed Spotify's. If that is not
+    /// possible, Spotify is asked the next time.
+    fn edit(&self, name: &str, change: impl FnOnce(&mut Saved) -> bool) {
+        let mut edits = self.edits.lock().unwrap();
+        *edits += 1;
+        let age = self.store.age();
+        let fresh = self.is_fresh(name, LIST_FRESH);
+        if let Some(mut list) = self.store.read(name) {
+            if change(&mut list) {
+                self.store.write(name, age, &list);
+                if fresh {
+                    return;
+                }
+            }
+        }
+        self.store.doubt(name);
     }
 
     /// Adds a song to the end of a playlist.
     pub fn add_to_playlist(&self, playlist: &str, uri: &str) -> Result<(), ApiError> {
         let url = format!("{API}playlists/{}/items", checked(playlist)?);
-        self.send(Method::Post, &url, &[], Some(&json!({"uris": [uri]}))).map(drop)
+        let reply = self.send(Method::Post, &url, &[], Some(&json!({"uris": [uri]})))?;
+        let name = format!("playlist-{playlist}");
+        let fresh = self.is_fresh(&name, LIST_FRESH);
+        self.edit(&name, |list| {
+            // Only the new song is missing then, unless somebody else changed
+            // the playlist as well, or it was loaded again already.
+            let version = text(&reply["snapshot_id"]);
+            let known = fresh && list.version != version;
+            if known {
+                list.version = version;
+                list.total += 1;
+            }
+            known
+        });
+        Ok(())
     }
 
     /// The devices Spotify can play on right now.
@@ -506,8 +891,16 @@ impl Api {
         Ok(reply["devices"].as_array().into_iter().flatten().filter_map(parse_device).collect())
     }
 
-    pub fn device_id(&self, name: &str) -> Result<Option<String>, ApiError> {
-        Ok(self.devices()?.into_iter().find(|d| d.name == name).map(|d| d.id))
+    /// Looks for this computer's player.
+    pub fn find_here(&self, name: &str) -> Result<Option<String>, ApiError> {
+        let found = self.devices()?.into_iter().find(|d| d.name == name).map(|d| d.id);
+        self.here.lock().unwrap().clone_from(&found);
+        Ok(found)
+    }
+
+    /// Where this computer's player was the last time.
+    pub fn here(&self) -> Option<String> {
+        self.here.lock().unwrap().clone()
     }
 
     /// Moves the music to another device. What was paused stays paused.
@@ -548,6 +941,59 @@ impl Api {
     pub fn play(&self, device: &str, start: &Start) -> Result<(), ApiError> {
         self.call(&format!("{API}me/player/play"), &[("device_id", device)], Some(&play_body(start))).map(drop)
     }
+}
+
+/// What to do after a page of a long list.
+#[derive(PartialEq)]
+enum Next {
+    Page,
+    /// Go on after what was saved.
+    Rest,
+    Nothing,
+}
+
+/// Completes the liked songs loaded so far with saved ones, if they fit.
+///
+/// Liked songs are only added at the top or removed, so their places all shift
+/// by the difference of the two totals once every change has been passed.
+fn join(new: &mut Saved, old: &Saved) -> bool {
+    let shift = new.total as i64 - old.total as i64;
+    let place = |track: &Track| track.position as i64;
+    let as_before = |track: &Track| {
+        let same = old.rows.binary_search_by_key(&(place(track) - shift), |row| row.song().map_or(-1, place));
+        same.is_ok_and(|i| old.rows[i].song().is_some_and(|t| t.uri == track.uri))
+    };
+    let last = new.rows.iter().rev().take(PROOF).filter_map(Item::song);
+    if last.clone().count() < PROOF || !last.clone().all(as_before) {
+        return false;
+    }
+    let rest = old.rows.iter().filter_map(Item::song).filter(|t| place(t) + shift >= new.seen as i64);
+    new.rows.extend(rest.map(|t| Item::Song(Track { position: (place(t) + shift) as usize, ..t.clone() })));
+    new.seen = new.seen.max((old.seen as i64 + shift).max(0) as usize).min(new.total);
+    true
+}
+
+/// The kind of a request, without the IDs in it. Spotify counts requests by
+/// kind but does not say which ones it counts together.
+fn kind(method: Method, url: &str) -> String {
+    let path = url.strip_prefix(API).unwrap_or(url).split('?').next().unwrap_or_default();
+    let mut parts: Vec<_> = path.split('/').collect();
+    if parts.len() > 1 && matches!(parts[0], "playlists" | "albums" | "artists" | "tracks" | "users") {
+        parts.remove(1);
+    }
+    let method = match method {
+        Method::Get => "GET",
+        Method::Put => "PUT",
+        Method::Post => "POST",
+        Method::Delete => "DELETE",
+    };
+    format!("{method} {}", parts.join("/"))
+}
+
+fn read_blocked(file: &std::path::Path) -> BTreeMap<String, u64> {
+    let saved = std::fs::read(file).ok().and_then(|text| serde_json::from_slice::<Value>(&text).ok());
+    let entries = saved.as_ref().and_then(Value::as_object).into_iter().flatten();
+    entries.filter_map(|(kind, until)| Some((kind.clone(), until.as_u64()?))).collect()
 }
 
 /// Loads several pages at once but hands them over in order. Stops at the first
@@ -804,6 +1250,67 @@ mod tests {
         let found: Vec<_> = tracks.iter().map(|t| (t.title.as_str(), t.position)).collect();
         assert_eq!(found, [("one", 50), ("two", 53)]);
         assert_eq!(tracks[0].artist, "A, B");
+    }
+
+    /// Liked songs with these names, of which so many are loaded.
+    fn saved(names: &[usize], seen: usize) -> Saved {
+        let song = |(position, name): (usize, &usize)| {
+            Item::Song(Track { uri: format!("spotify:track:{name}"), position, ..Track::default() })
+        };
+        let rows = names.iter().enumerate().take(seen).map(song).collect();
+        Saved { total: names.len(), seen: seen.min(names.len()), rows, ..Saved::default() }
+    }
+
+    #[test]
+    fn joins_new_liked_songs_with_saved_ones() {
+        let before: Vec<usize> = (100..400).collect();
+        let old = saved(&before, 300);
+        let check = |now: &[usize], pages: usize| {
+            // Not before every change has been passed.
+            for page in 1..pages {
+                assert!(!join(&mut saved(now, page * LIST_PAGE), &old), "{page} of {pages}");
+            }
+            let mut new = saved(now, pages * LIST_PAGE);
+            assert!(join(&mut new, &old));
+            assert_eq!(new, saved(now, now.len()));
+        };
+        check(&before, 1);
+        let added = |names: &[usize]| [names, &before].concat();
+        check(&added(&[1, 2, 3]), 1);
+        check(&added(&(1..46).collect::<Vec<_>>()), 2);
+        let without = |list: &[usize], names: &[usize]| -> Vec<usize> {
+            list.iter().copied().filter(|n| !names.contains(n)).collect()
+        };
+        check(&without(&before, &[180]), 2);
+        check(&without(&before, &[110, 290]), 4);
+        // One came and one went, so the total is the same.
+        check(&without(&added(&[1]), &[230]), 3);
+        // Only the beginning was saved.
+        let mut new = saved(&added(&[1, 2]), LIST_PAGE);
+        assert!(join(&mut new, &saved(&before, 150)));
+        assert_eq!(new, saved(&added(&[1, 2]), 152));
+        assert!(!join(&mut saved(&[1, 2, 3], 3), &saved(&[1, 2, 3], 3)), "too few to be sure");
+    }
+
+    #[test]
+    fn stops_asking_while_spotify_refuses() {
+        let kinds = [("playlists/abc/items", "GET playlists/items"), ("me/tracks?offset=50", "GET me/tracks")];
+        for (path, expected) in kinds {
+            assert_eq!(kind(Method::Get, &format!("{API}{path}")), expected);
+        }
+        let folder = std::env::temp_dir().join(format!("pebble-limits-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        Api::new(folder.clone()).block("GET me/tracks".into(), 14_689);
+        // Also after a restart, and without a sign-in: nothing is sent.
+        let api = Api::new(folder.clone());
+        let error = api.call(&format!("{API}me/tracks"), &[("limit", "50")], None).unwrap_err();
+        assert_eq!(error.to_string(), "Spotify's limit for requests is reached. Try again in about 4 hours.");
+        assert!(matches!(api.call(&format!("{API}me/player"), &[], None), Err(ApiError::SignedOut)));
+        api.block("GET me/player".into(), 0);
+        assert_eq!(api.blocked_for("GET me/player"), None);
+        std::fs::remove_dir_all(folder).unwrap();
+        let words = [(30, "a minute"), (91, "2 minutes"), (7200, "about 2 hours"), (200_000, "about 2 days")];
+        assert!(words.iter().all(|(seconds, text)| about(*seconds) == *text));
     }
 
     #[test]

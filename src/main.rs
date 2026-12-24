@@ -11,8 +11,9 @@ mod jukebox;
 mod outputs;
 mod remote;
 mod soloist;
+mod store;
 
-use api::{Api, ApiError, Artist, Header, Item, Start, Track};
+use api::{Api, ApiError, Artist, Header, Item, Playlist, Start, Track};
 use covers::{Cache, Cover, Loader};
 use engine::{Engine, Notice, DEVICE_NAME};
 use jukebox::Order;
@@ -689,27 +690,32 @@ impl App {
         // Signing out, or in as somebody else, makes the answer useless.
         let latest = self.latest_sign_in.clone();
         let ticket = latest.load(SeqCst);
-        self.background(move |app| match app.api.playlists() {
-            Ok(playlists) => app.ui(move |w| {
-                if latest.load(SeqCst) != ticket {
-                    return;
-                }
-                let entries = playlists
-                    .into_iter()
-                    .map(|p| PlaylistEntry {
-                        name: p.name.into(),
-                        id: p.id.into(),
-                        uri: p.uri.into(),
-                        cover_url: p.cover_url.into(),
-                        large_cover_url: p.large_cover_url.into(),
-                        editable: p.editable,
-                        ..Default::default()
-                    })
-                    .collect();
-                replace_playlists(&w, entries);
-                w.invoke_view_changed();
-            }),
-            Err(e) => app.report(e),
+        self.background(move |app| {
+            let show = |playlists: Vec<Playlist>| {
+                let latest = latest.clone();
+                app.ui(move |w| {
+                    if latest.load(SeqCst) != ticket {
+                        return;
+                    }
+                    let entries = playlists
+                        .into_iter()
+                        .map(|p| PlaylistEntry {
+                            name: p.name.into(),
+                            id: p.id.into(),
+                            uri: p.uri.into(),
+                            cover_url: p.cover_url.into(),
+                            large_cover_url: p.large_cover_url.into(),
+                            editable: p.editable,
+                            ..Default::default()
+                        })
+                        .collect();
+                    replace_playlists(&w, entries);
+                    w.invoke_view_changed();
+                });
+            };
+            if let Err(e) = app.api.playlists(show) {
+                app.report(e);
+            }
         });
     }
 
@@ -774,12 +780,12 @@ impl App {
             }
         };
         self.background(move |app| {
-            let songs = |tracks: Vec<Track>| app.add_songs(ticket, tracks.into_iter().map(Item::Song).collect());
+            let songs = |rows, anew| app.add_songs(ticket, rows, anew);
             let page = |header: Option<Header>, rows| {
                 if let Some(header) = header {
                     app.set_header(ticket, header);
                 }
-                app.add_songs(ticket, rows)
+                app.add_songs(ticket, rows, false)
             };
             let result = match &source {
                 Source::Files => Ok(()),
@@ -791,7 +797,7 @@ impl App {
                     let full = rows.iter().filter(|r| matches!(r, Item::Song(_))).count() == api::SEARCH_PAGE;
                     let more = full && !thorough;
                     app.when_open(ticket, move |w| w.set_more_found(more));
-                    app.add_songs(ticket, rows)
+                    app.add_songs(ticket, rows, false)
                 }),
             };
             app.end_list(ticket, result);
@@ -932,7 +938,7 @@ impl App {
                         return false;
                     }
                     files.extend_from_slice(&found);
-                    app.add_songs(ticket, found.into_iter().map(|e| Item::Song(e.track)).collect())
+                    app.add_songs(ticket, found.into_iter().map(|e| Item::Song(e.track)).collect(), false)
                 })
             });
             app.end_list(ticket, result.map_err(ApiError::Other));
@@ -990,8 +996,9 @@ impl App {
         ticket
     }
 
-    /// Returns false when another list was opened in the meantime.
-    fn add_songs(&self, ticket: u64, rows: Vec<Item>) -> bool {
+    /// Adds to the list, or starts it anew. Returns false when another list was
+    /// opened in the meantime.
+    fn add_songs(&self, ticket: u64, rows: Vec<Item>, anew: bool) -> bool {
         let latest = self.latest_list.clone();
         if latest.load(SeqCst) != ticket {
             return false;
@@ -1002,7 +1009,7 @@ impl App {
             }
             let count = rows.iter().filter(|r| matches!(r, Item::Song(_))).count() as i32;
             let songs = rows.into_iter().map(Song::from);
-            if GALLERY.with_borrow_mut(|g| std::mem::take(&mut g.outdated)) {
+            if GALLERY.with_borrow_mut(|g| std::mem::take(&mut g.outdated)) || anew {
                 replace_songs(&w, songs.collect());
             } else if let Some(model) = w.get_songs().as_any().downcast_ref::<VecModel<Song>>() {
                 model.extend(songs);
@@ -1075,14 +1082,19 @@ impl App {
             }
         }
         self.wake_player();
-        let device = self.api.device_id(DEVICE_NAME)?.ok_or_else(unseen)?;
+        let find = || self.api.find_here(DEVICE_NAME)?.ok_or_else(unseen);
+        let device = self.api.here().map_or_else(find, Ok)?;
         if self.latest_play.load(SeqCst) != ticket {
             return Ok(());
         }
         if shuffle {
             let _ = self.commands.send(Command::Shuffle(true));
         }
-        self.api.play(&device, start)?;
+        match self.api.play(&device, start) {
+            // The player came back with another address.
+            Err(ApiError::NotFound) => self.api.play(&find()?, start)?,
+            other => other?,
+        }
         self.take_over();
         Ok(())
     }
@@ -1164,9 +1176,9 @@ impl App {
         let mut device = None;
         let deadline = Instant::now() + ACTIVATE_LIMIT;
         while device.is_none() && Instant::now() < deadline {
-            device = self.api.device_id(DEVICE_NAME)?;
+            device = self.api.find_here(DEVICE_NAME)?;
             if device.is_none() {
-                std::thread::sleep(Duration::from_millis(500));
+                std::thread::sleep(Duration::from_secs(1));
             }
         }
         let device = device.ok_or_else(unseen)?;
@@ -1537,7 +1549,10 @@ impl From<Item> for Song {
                 cover_url: cover_url.into(),
                 ..Default::default()
             },
-            Item::Heading(title) => Song { kind: RowKind::Heading, title: title.into(), ..Default::default() },
+            // Playlists have a list of their own.
+            Item::Playlist(Playlist { name: title, .. }) | Item::Heading(title) => {
+                Song { kind: RowKind::Heading, title: title.into(), ..Default::default() }
+            }
         }
     }
 }

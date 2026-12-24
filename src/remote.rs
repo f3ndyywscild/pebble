@@ -9,8 +9,9 @@ use std::time::{Duration, Instant};
 
 /// Spotify needs a moment until its answers show what a command did.
 const SOON: Duration = Duration::from_millis(800);
-const WHILE_PLAYING: Duration = Duration::from_secs(3);
-const WHILE_PAUSED: Duration = Duration::from_secs(6);
+/// Spotify limits how much Pebble may ask in a day, so not more often than this.
+const WHILE_PLAYING: Duration = Duration::from_secs(5);
+const WHILE_PAUSED: Duration = Duration::from_secs(20);
 /// How long Spotify may still name the old device after a move.
 const SETTLE: Duration = Duration::from_secs(8);
 
@@ -154,7 +155,7 @@ mod tests {
         expect(&mut state, Command::Play);
         assert!(state.playing && state.position_now(now_ms() + 2000) >= 7000);
         assert_eq!(pause(&state), WHILE_PLAYING);
-        expect(&mut state, Command::Seek(99_000));
+        expect(&mut state, Command::Seek(97_000));
         assert!(pause(&state) < WHILE_PLAYING);
         expect(&mut state, Command::Pause);
         assert!(!state.playing && state.position_now(now_ms() + 2000) < 99_500);

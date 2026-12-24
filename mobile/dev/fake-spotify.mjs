@@ -42,9 +42,13 @@ export function fakeSpotify() {
   let phone = null; // { id, name, events }
   const computer = { id: 'computer', name: 'Pebble', type: 'Computer' };
   const player = { device: null, uris: [], context: null, index: 0, playing: false, position: 0, at: 0, shuffle: false, repeat: 'off', volume: { computer: 65 } };
-  const faults = { status: 0, count: 0 };
+  const faults = { status: 0, count: 0, after: 1, path: '' };
+  const requests = {}; // how many of each kind came
+  const elsewhere = { count: 0, uri: '' };
   const liked = new Set();
+  const gone = new Set(); // no longer liked
   const added = {}; // songs added to playlists
+  const snapshot = (id) => `state${added[id]?.length ?? 0}`;
   let readOnly = false; // signed in without permission to change anything
 
   const trackOf = (uri, origin) => makeTrack(Number(uri.replace(/\D/g, '')), origin);
@@ -97,9 +101,12 @@ export function fakeSpotify() {
       if (readOnly) return [403, { error: { message: 'Insufficient client scope' } }];
       if (change[1]) {
         (added[change[1]] ??= []).push(...body.uris);
-        return [201, { snapshot_id: 'x' }];
+        return [201, { snapshot_id: snapshot(change[1]) }];
       }
-      for (const uri of query.get('uris').split(',')) if (method === 'PUT') liked.add(uri); else liked.delete(uri);
+      for (const uri of query.get('uris').split(',')) {
+        if (method === 'PUT') liked.add(uri);
+        else { liked.delete(uri); gone.add(uri); }
+      }
       return [200];
     }
     if (method === 'GET') {
@@ -127,7 +134,13 @@ export function fakeSpotify() {
         }));
         return [200, { items, next: null }];
       }
-      if (path === 'me/tracks') return page((from, to) => range(from, to, (i) => ({ track: makeTrack(i, origin) })), LIKED, 50);
+      if (path === 'me/tracks') {
+        // The latest come first.
+        const songs = [...[...liked].reverse().map((uri) => trackOf(uri, origin)), ...range(0, LIKED, (i) => makeTrack(i, origin)).filter((t) => !gone.has(t.uri) && !liked.has(t.uri))];
+        return page((from, to) => songs.slice(from, to).map((track) => ({ track })), songs.length, 50);
+      }
+      const about = /^playlists\/(\w+)$/.exec(path)?.[1];
+      if (about) return [200, { snapshot_id: snapshot(about) }];
       const id = /^playlists\/(\w+)\/items$/.exec(path)?.[1];
       if (id === 'foreign') return [403, { error: { message: 'Forbidden' } }];
       if (id) {
@@ -248,8 +261,17 @@ export function fakeSpotify() {
       response.write(`event: ready\ndata: ${id}\n\n`);
       return true;
     }
-    // For tests: the next answers fail with this status; or look at the player.
-    if (path === 'fail') return send(200, Object.assign(faults, { status: Number(searchParams.get('status')), count: Number(searchParams.get('count') ?? 1) }));
+    // For tests: the next answers fail with this status, or only those to paths
+    // that start like this; look at the player; or count the requests.
+    if (path === 'fail') {
+      return send(200, Object.assign(faults, {
+        status: Number(searchParams.get('status')), count: Number(searchParams.get('count') ?? 1),
+        after: searchParams.get('after') ?? 1, path: searchParams.get('path') ?? '',
+      }));
+    }
+    if (path === 'requests') return send(200, requests);
+    // Likes a song after so many more requests, as if on another device.
+    if (path === 'like-after') return send(200, Object.assign(elsewhere, { count: Number(searchParams.get('count')), uri: searchParams.get('uri') }));
     if (path === 'revoke') return send(200, { refresh: (refresh = 'revoked'), access: ++access });
     if (path === 'readonly') return send(200, { readOnly: (readOnly = searchParams.get('on') === '1') });
     if (path === 'look') return send(200, { ...player, now: now(), phone: phone?.id });
@@ -257,9 +279,12 @@ export function fakeSpotify() {
     if (cover) return send(200, drawCover(HUES[cover], size), 'image/svg+xml');
     if (path.startsWith('v1/')) {
       const text = await read();
-      if (faults.count > 0) {
+      const kind = `${request.method} ${path.slice(3)}`;
+      requests[kind] = (requests[kind] ?? 0) + 1;
+      if (elsewhere.count > 0 && --elsewhere.count === 0) liked.add(elsewhere.uri);
+      if (faults.count > 0 && path.slice(3).startsWith(faults.path)) {
         faults.count--;
-        response.setHeader('Retry-After', '1');
+        response.setHeader('Retry-After', faults.after);
         return send(faults.status, { error: { message: 'Made to fail' } });
       }
       if (request.headers.authorization !== `Bearer access${access}`) return send(401);
