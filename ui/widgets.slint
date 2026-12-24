@@ -11,13 +11,16 @@ export global Theme {
     out property <color> selected: root.light ? #17151c14 : #ffffff1f;
     out property <color> track: root.light ? #17151c33 : #ffffff38;
     out property <color> well: root.light ? #ffffff80 : #00000038;
-    // Taken from the current cover, see accent() in src/glass.rs. The first is
-    // for buttons and bars, the second for text.
+    // Taken from the current cover, see accents() in src/glass.rs: for bars, for
+    // text, and for glass, which is see-through and carries plain text.
     in-out property <color> accent: #ab93ee;
-    out property <color> accent-hover: root.light ? root.accent.brighter(0.25) : root.accent.mix(#ffffff, 0.7);
     in-out property <color> accent-text: #d2c5fb;
-    // What is written on a button in this color.
-    out property <color> on-accent: root.light ? #ffffff : #17151c;
+    in-out property <color> accent-glass: #8a68e0;
+    // How strong the color of the glass is, and the light on its rim. The tests
+    // in src/glass.rs use the same numbers.
+    out property <float> glass: 0.56;
+    out property <color> rim: root.light ? #ffffffc0 : #ffffff59;
+    out property <color> shine: root.light ? #ffffff8c : #ffffff38;
     out property <color> warning: root.light ? #84320a : #ffd08a;
     out property <string> icons: "Segoe Fluent Icons";
     // How long things take to react to the pointer.
@@ -25,6 +28,28 @@ export global Theme {
     // Moves the bars beside the song that plays; stands still while it is paused.
     in-out property <int> beat;
     in-out property <bool> playing;
+}
+
+// A piece of glass, lit from above. Its color shows whatever lies behind it.
+component Glass inherits Rectangle {
+    in property <color> tint: Theme.accent-glass;
+    // How much of the color it has, and how much the pointer adds.
+    in property <float> strength: Theme.glass;
+    in property <float> lit;
+    property <float> depth: root.strength + 0.10 * root.lit;
+
+    background: @linear-gradient(180deg, root.tint.with-alpha(root.depth) 0%, root.tint.with-alpha(root.depth * 0.7) 100%);
+    border-width: 1px;
+    border-color: Theme.rim;
+    // The light that gathers below the upper edge.
+    Rectangle {
+        x: 1px;
+        y: 1px;
+        width: parent.width - 2px;
+        height: parent.height - 2px;
+        border-radius: parent.border-radius - 1px;
+        background: @linear-gradient(180deg, Theme.shine 0%, Theme.shine.transparentize(0.65) 30%, Theme.shine.with-alpha(0) 70%, Theme.shine.with-alpha(0.12) 100%);
+    }
 }
 
 export component IconButton inherits Rectangle {
@@ -50,19 +75,25 @@ export component IconButton inherits Rectangle {
     animate lit { duration: Theme.quick; }
 
     // Gives way a little when it is pressed.
-    Rectangle {
-        property <length> face: root.size - (touch.pressed ? 4px : root.primary && !touch.has-hover ? 2px : 0px);
-        animate face { duration: Theme.quick; easing: ease-out; }
-        width: self.face;
-        height: self.face;
-        border-radius: self.face / 2;
-        background: root.primary ? Theme.accent-hover.mix(Theme.accent, root.lit) : Theme.selected.mix(Theme.selected.with-alpha(0), root.lit);
+    property <length> face: root.size - (touch.pressed ? 4px : root.primary && !touch.has-hover ? 2px : 0px);
+    animate face { duration: Theme.quick; easing: ease-out; }
+    if root.primary: Glass {
+        width: root.face;
+        height: root.face;
+        border-radius: root.face / 2;
+        lit: root.lit;
+    }
+    if !root.primary: Rectangle {
+        width: root.face;
+        height: root.face;
+        border-radius: root.face / 2;
+        background: Theme.selected.mix(Theme.selected.with-alpha(0), root.lit);
     }
     Text {
         text: root.icon;
         font-family: Theme.icons;
         font-size: root.primary ? 17px : 15px;
-        color: root.primary ? Theme.on-accent : root.active ? Theme.accent-text : Theme.text.mix(Theme.muted, root.lit);
+        color: root.primary ? Theme.text : root.active ? Theme.accent-text : Theme.text.mix(Theme.muted, root.lit);
         horizontal-alignment: center;
         vertical-alignment: center;
         width: 100%;
@@ -101,8 +132,13 @@ export component TextButton inherits Rectangle {
     border-radius: 17px;
     property <float> lit: touch.has-hover && root.enabled ? 1 : 0;
     animate lit { duration: Theme.quick; }
-    background: root.primary ? Theme.accent-hover.mix(Theme.accent, root.lit) : Theme.track.mix(Theme.selected, root.lit);
     opacity: root.enabled ? 1 : 0.4;
+    Glass {
+        border-radius: root.border-radius;
+        tint: root.primary ? Theme.accent-glass : Theme.text;
+        strength: root.primary ? Theme.glass : 0.10;
+        lit: root.lit;
+    }
 
     HorizontalLayout {
         padding-left: 16px;
@@ -113,14 +149,14 @@ export component TextButton inherits Rectangle {
             text: root.icon;
             font-family: Theme.icons;
             font-size: 13px;
-            color: root.primary ? Theme.on-accent : Theme.text;
+            color: Theme.text;
             vertical-alignment: center;
         }
         Text {
             text: root.text;
             font-size: 14px;
             font-weight: 600;
-            color: root.primary ? Theme.on-accent : Theme.text;
+            color: Theme.text;
             vertical-alignment: center;
         }
     }
@@ -250,7 +286,7 @@ export component Bar inherits Rectangle {
     height: 20px;
 
     // Swells while it can be moved.
-    property <length> thickness: root.busy ? 6px : 4px;
+    property <length> thickness: root.busy ? 8px : 5px;
     animate thickness { duration: Theme.quick; easing: ease-out; }
     property <length> knob: root.busy ? 14px : 0px;
     animate knob { duration: Theme.quick; easing: ease-out; }
@@ -267,7 +303,7 @@ export component Bar inherits Rectangle {
         width: parent.width * root.shown;
         height: root.thickness;
         border-radius: self.height / 2;
-        background: Theme.accent;
+        background: @linear-gradient(180deg, Theme.accent.mix(white, 0.55) 0%, Theme.accent 55%);
     }
     if root.knob > 0: Rectangle {
         x: clamp(root.width * root.shown - self.width / 2, 0px, root.width - self.width);
@@ -423,8 +459,14 @@ export component Row inherits Rectangle {
     accessible-action-default => { root.chosen(); }
 
     border-radius: 14px;
-    background: touch.pressed ? Theme.track : root.active ? Theme.selected : touch.has-hover ? Theme.hover : Theme.hover.with-alpha(0);
+    property <bool> playing: root.active && root.plays;
+    background: touch.pressed ? Theme.track : root.active && !root.playing ? Theme.selected : touch.has-hover && !root.playing ? Theme.hover : Theme.hover.with-alpha(0);
     animate background { duration: Theme.quick; }
+    // Not animated itself, or it would lag behind when a new cover changes it.
+    if root.playing: Rectangle {
+        border-radius: root.border-radius;
+        background: Theme.accent-glass.with-alpha(Theme.light ? 0.16 : 0.17);
+    }
 
     // Links and buttons lie on top of it; it still knows of the pointer then.
     touch := TouchArea {

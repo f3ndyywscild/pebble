@@ -1644,8 +1644,8 @@ fn paint_backdrop(window: &MainWindow, blend: bool) {
 fn show_accents(window: &MainWindow, softly: bool) {
     let light = window.global::<Theme>().get_light();
     let accents = GALLERY.with_borrow(|g| g.backdrop.accents(light));
-    let [accent, text] = accents.map(|[r, g, b]| Color::from_rgb_u8(r, g, b));
-    window.invoke_tint(accent, text, softly);
+    let [accent, text, glass] = accents.map(|[r, g, b]| Color::from_rgb_u8(r, g, b));
+    window.invoke_tint(accent, text, glass, softly);
 }
 
 /// Puts the new cover into the large view, over the last one.

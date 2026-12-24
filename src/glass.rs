@@ -139,17 +139,21 @@ impl Backdrop {
         sum.map(|total| total / high)
     }
 
-    /// The color of the cover for buttons and bars, and a stronger one for text.
-    /// Each is as bright as it takes to stand out on every background of the
-    /// theme, which the tests check.
-    pub fn accents(&self, light: bool) -> [[u8; 3]; 2] {
+    /// The color of the cover for bars, a stronger one for text, and a deeper one
+    /// for glass with text on it. Each is as bright as it takes to be readable
+    /// on every background of the theme, which the tests check.
+    pub fn accents(&self, light: bool) -> [[u8; 3]; 3] {
         let main = if self.cover.is_empty() { NO_COVER } else { self.main_color() };
         let low = main.iter().copied().fold(1.0, f32::min);
         // Covers without a color get white or black, not a dull gray.
         let colorful = ((1.0 - low) / 0.3).min(1.0);
         let color = main.map(|c| linear((1.0 - (1.0 - c) * 1.35).max(0.0)));
         let own = luminance(color);
-        let goals = if light { [(0.07, 0.012), (0.030, 0.012)] } else { [(0.45, 0.86), (0.69, 1.0)] };
+        let goals = if light {
+            [(0.07, 0.012), (0.030, 0.012), (0.27, 0.40)]
+        } else {
+            [(0.45, 0.86), (0.69, 1.0), (0.25, 0.19)]
+        };
         goals.map(|(goal, gray)| {
             let goal = gray + (goal - gray) * colorful;
             // Darker by dimming it, brighter by adding white.
@@ -457,9 +461,6 @@ mod tests {
         for (is_light, color, muted, dim, selected) in [dark, light] {
             for (n, backdrop) in backdrops.iter().enumerate() {
                 let accents = backdrop.accents(is_light).map(|a| a.map(f32::from));
-                // What is written on the main buttons: Theme.on-accent.
-                let written = if is_light { [255.0; 3] } else { [23.0, 21.0, 28.0] };
-                assert!(contrast(accents[0], written) >= 4.5, "light {is_light}, cover {n}: {accents:?}");
                 let picture = paint(backdrop, is_light, 240, 160, 1.0, &[PANE]);
                 for (i, p) in picture.as_slice().iter().enumerate() {
                     let (x, y) = ((i % 240) as f32 + 0.5, (i / 240) as f32 + 0.5);
@@ -468,7 +469,17 @@ mod tests {
                         continue;
                     }
                     let plain = [p.r, p.g, p.b].map(f32::from);
-                    for back in [plain, over(plain, (color, selected))] {
+                    // Buttons of tinted glass that the pointer lights up: Theme.glass,
+                    // what Glass in widgets.slint adds to it, and Theme.shine. Their
+                    // text is in the middle, where the color has lost a tenth and
+                    // the shine most of its strength.
+                    let shine = if is_light { 0.55 } else { 0.22 };
+                    let button = over(over(plain, (accents[2], (0.56 + 0.10) * 0.9)), ([255.0; 3], shine * 0.2));
+                    let on_button = contrast(color, button);
+                    assert!(on_button >= 4.5, "light {is_light}, cover {n}: a button of {button:?} gives {on_button}");
+                    // The song that plays lies on a little of the same glass.
+                    let playing = over(plain, (accents[2], if is_light { 0.16 } else { 0.17 }));
+                    for back in [plain, over(plain, (color, selected)), playing] {
                         // Large text may stand out less.
                         for (strength, enough) in [(muted, 4.5), (dim, 3.0)] {
                             let contrast = contrast(over(back, (color, strength)), back);

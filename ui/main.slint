@@ -475,14 +475,17 @@ export component MainWindow inherits Window {
     // The colors taken from the cover. A new theme shows its own at once.
     property <color> accent: Theme.accent;
     property <color> accent-text: Theme.accent-text;
+    property <color> accent-glass: Theme.accent-glass;
     property <bool> softly;
-    animate accent, accent-text { duration: 500ms; easing: ease-in-out; enabled: root.softly; }
+    animate accent, accent-text, accent-glass { duration: 500ms; easing: ease-in-out; enabled: root.softly; }
     changed accent => { Theme.accent = root.accent; }
     changed accent-text => { Theme.accent-text = root.accent-text; }
-    public function tint(accent: color, text: color, softly: bool) {
+    changed accent-glass => { Theme.accent-glass = root.accent-glass; }
+    public function tint(accent: color, text: color, glass: color, softly: bool) {
         root.softly = softly;
         root.accent = accent;
         root.accent-text = text;
+        root.accent-glass = glass;
     }
 
     // The large view of the current song, in place of the lists.
