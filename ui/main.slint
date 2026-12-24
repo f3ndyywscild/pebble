@@ -1,6 +1,7 @@
 import { ListView, Palette } from "std-widgets.slint";
 import { Bar, Cover, Field, IconButton, Link as TextLink, Option, People, Person, Row, TextButton, Theme } from "widgets.slint";
 import { LyricLine, LyricsView } from "lyrics.slint";
+import { FlyingCover, NowPlaying } from "now.slint";
 export { Theme }
 
 // A place in the window; the radius is for its corners.
@@ -234,7 +235,9 @@ component PlayerBar inherits Rectangle {
     in property <bool> is-file;
     in property <bool> lyrics-open;
     callback toggle-lyrics();
-    callback open-song();
+    // The large view of the song is open.
+    in property <bool> now-open;
+    callback toggle-now();
     callback toggle-play();
     callback next();
     callback previous();
@@ -259,15 +262,14 @@ component PlayerBar inherits Rectangle {
                 border-radius: 12px;
                 source: root.cover;
                 loaded: root.has-cover;
-                property <bool> on-spotify: parent.on-spotify;
+                badge: cover-touch.has-hover ? (root.now-open ? "\u{e70d}" : "\u{e70e}") : "";
                 accessible-role: button;
-                accessible-enabled: self.on-spotify;
-                accessible-label: "Open this song in Spotify";
-                accessible-action-default => { if (self.on-spotify) { root.open-song(); } }
-                if self.on-spotify: TouchArea {
+                accessible-label: root.now-open ? "Back to the list" : "Show this song large";
+                accessible-action-default => { root.toggle-now(); }
+                cover-touch := TouchArea {
                     mouse-cursor: MouseCursor.pointer;
-                    clicked => { root.open-song(); }
-                    Tooltip { text: @markdown("Open in Spotify"); }
+                    clicked => { root.toggle-now(); }
+                    Tooltip { text: root.now-open ? @markdown("Back to the list") : @markdown("Show this song large"); }
                 }
             }
             VerticalLayout {
@@ -470,6 +472,52 @@ export component MainWindow inherits Window {
     property <float> blend: root.second-in-front ? 1 : 0;
     animate blend { duration: 500ms; easing: ease-in-out; }
 
+    // The colors taken from the cover. A new theme shows its own at once.
+    property <color> accent: Theme.accent;
+    property <color> accent-text: Theme.accent-text;
+    property <bool> softly;
+    animate accent, accent-text { duration: 500ms; easing: ease-in-out; enabled: root.softly; }
+    changed accent => { Theme.accent = root.accent; }
+    changed accent-text => { Theme.accent-text = root.accent-text; }
+    public function tint(accent: color, text: color, softly: bool) {
+        root.softly = softly;
+        root.accent = accent;
+        root.accent-text = text;
+    }
+
+    // The large view of the current song, in place of the lists.
+    in-out property <bool> now-open;
+    property <float> opened: root.now-open ? 1 : 0;
+    animate opened { duration: 420ms; easing: cubic-bezier(0.3, 0, 0.1, 1); }
+    // Also while it still closes.
+    out property <bool> now-visible: root.now-open || root.opened > 0;
+    changed now-visible => { root.song-view-changed(); }
+    changed now-open => { root.repaint-softly(); }
+    callback repaint-softly();
+    // Something about the current song came into sight, or went out of it.
+    callback song-view-changed();
+    property <length> now-height: root.lists-bottom - root.gap;
+    property <length> now-side: round(min(root.now-height - 56px, root.width * 0.42, 640px) / 1px) * 1px;
+    property <length> now-text-width: min(root.width - root.now-side - 132px, 760px);
+    property <length> now-left: round((root.width - root.now-side - 48px - root.now-text-width) / 2px) * 1px;
+    property <length> now-text-left: root.now-left + root.now-side + 48px;
+    out property <Pane> now-cover: { x: root.now-left, y: root.gap + (root.now-height - root.now-side) / 2, width: root.now-side, height: root.now-side, radius: 22px };
+    in property <image> large-cover;
+    in property <bool> has-large-cover;
+    in property <image> last-large-cover;
+    property <bool> freshening;
+    property <float> fresh: 1;
+    animate fresh { duration: 450ms; easing: ease-in-out; enabled: root.freshening; }
+    // Lets the large cover appear over the last one.
+    public function freshen() {
+        root.freshening = false;
+        root.fresh = 0;
+        root.freshening = true;
+        root.fresh = 1;
+    }
+    property <length> now-above;
+    property <length> now-below;
+
     // Where the glass and the ends of the lists are; src/glass.rs paints them.
     property <length> gap: 10px;
     property <length> bar-height: 80px;
@@ -478,10 +526,15 @@ export component MainWindow inherits Window {
     property <length> songs-left: root.gap + root.side-width + 14px;
     out property <Pane> sidebar: { x: root.gap, y: root.gap, width: root.side-width, height: root.lists-bottom - root.gap, radius: 22px };
     out property <Pane> bar: { x: root.gap, y: root.height - root.gap - root.bar-height, width: root.width - 2 * root.gap, height: root.bar-height, radius: 22px };
-    out property <Pane> songs-end: { x: root.songs-left, y: root.lists-bottom - 32px, width: root.width - root.songs-left - root.gap, height: 32px };
+    property <length> words-left: root.now-open ? root.now-text-left - 14px : root.songs-left;
+    property <length> words-width: root.now-open ? root.now-text-width + 14px : root.width - root.songs-left - root.gap;
+    out property <Pane> songs-end: { x: root.words-left, y: root.lists-bottom - 32px, width: root.words-width, height: 32px };
     out property <Pane> playlists-end: { x: root.gap + 8px, y: root.lists-bottom - 40px, width: root.side-width - 16px, height: 32px };
     // Below the header, which is 44px high while the lyrics are open.
-    out property <Pane> lyrics-top: { x: root.songs-left, y: root.gap + 66px, width: root.width - root.songs-left - root.gap, height: 28px };
+    out property <Pane> lyrics-top: { x: root.words-left, y: root.now-open ? root.gap + root.now-lyrics-top : root.gap + 66px, width: root.words-width, height: 28px };
+    // The title is at the top of small windows, and beside that of the cover in large ones.
+    property <length> now-title-top: max(14px, (root.now-height - root.now-side) / 2 - 44px);
+    property <length> now-lyrics-top: root.now-title-top + 130px;
     callback repaint();
     // The new theme spreads from here, over a picture of the old one.
     callback toggle-theme(Point);
@@ -593,8 +646,21 @@ export component MainWindow inherits Window {
 
     // The words of the current song, in place of the list.
     in-out property <bool> lyrics-open;
+    // The large view has a switch of its own, which it remembers.
+    in-out property <bool> now-lyrics;
+    changed now-lyrics => { root.remember-now-lyrics(); }
+    callback remember-now-lyrics();
+    // Lyrics are kept until the view that shows them has faded out.
+    out property <bool> lyrics-shown: (root.now-lyrics && root.now-visible) || (root.lyrics-open && root.opened < 1);
+    changed lyrics-shown => { root.song-view-changed(); }
+    function toggle-lyrics() {
+        if (root.now-open) {
+            root.now-lyrics = !root.now-lyrics;
+        } else {
+            root.lyrics-open = !root.lyrics-open;
+        }
+    }
     changed lyrics-open => {
-        root.lyrics-toggled();
         // What takes the place of the other fades in.
         root.swapping = false;
         root.swapped = 0;
@@ -612,10 +678,10 @@ export component MainWindow inherits Window {
     in property <int> lyrics-line: -1;
     // They come from lrclib.net, not from the user's file.
     in property <bool> lyrics-online;
+    property <string> lyrics-origin: root.lyrics.length == 0 ? "" : (root.lyrics-online ? "From lrclib.net" : "From your file") + (root.lyrics-synced ? "" : ", without times");
     // Stands in place of the lines while there are none.
     in property <string> lyrics-note;
     in property <bool> lyrics-failed;
-    callback lyrics-toggled();
     callback lyrics-tick();
     callback choose-line(int);
     callback look-again();
@@ -661,8 +727,26 @@ export component MainWindow inherits Window {
     }
     Timer {
         interval: 100ms;
-        running: root.playing && root.shown && root.lyrics-open && root.lyrics-synced;
+        running: root.playing && root.shown && root.lyrics-shown && root.lyrics-synced;
         triggered => { root.lyrics-tick(); }
+    }
+    // Windows can be told to show no animations; then this is 1 at once.
+    property <float> motion;
+    animate motion { duration: 1ms; }
+    property <bool> still;
+    property <bool> beating: root.playing && root.shown;
+    changed beating => {
+        Theme.playing = root.beating;
+        if (root.beating && root.motion == 0) {
+            root.motion = 1;
+            root.still = root.motion == 1;
+        }
+    }
+    Timer {
+        interval: 150ms;
+        // Only while the list is there to see.
+        running: root.beating && !root.still && !root.lyrics-open && root.opened < 1;
+        triggered => { Theme.beat += 1; }
     }
 
     Blend {
@@ -721,8 +805,10 @@ export component MainWindow inherits Window {
         init => { self.focus(); }
         key-pressed(event) => {
             // The second letters are the same keys on a Russian keyboard.
-            if (event.modifiers.control && (event.text == "f" || event.text == "\u{430}")) { search-box.focus(); return accept; }
-            if (event.modifiers.control && (event.text == "l" || event.text == "\u{434}")) { root.lyrics-open = !root.lyrics-open; return accept; }
+            if (event.modifiers.control && (event.text == "f" || event.text == "\u{430}")) { root.now-open = false; search-box.focus(); return accept; }
+            if (event.modifiers.control && (event.text == "l" || event.text == "\u{434}")) { root.toggle-lyrics(); return accept; }
+            if (event.modifiers.control && (event.text == "n" || event.text == "\u{442}")) { root.now-open = !root.now-open; return accept; }
+            if (root.now-open && (event.text == Key.Escape || (event.text == Key.LeftArrow && event.modifiers.alt))) { root.now-open = false; return accept; }
             if (root.lyrics-open && (event.text == Key.Escape || (event.text == Key.LeftArrow && event.modifiers.alt))) { root.lyrics-open = false; return accept; }
             if (event.text == Key.LeftArrow && event.modifiers.alt && root.can-go-back) { root.go-back(); return accept; }
             if (!root.ready) { return reject; }
@@ -747,8 +833,11 @@ export component MainWindow inherits Window {
             HorizontalLayout {
                 vertical-stretch: 1;
                 spacing: 14px;
+                // Hidden, not gone, so that the lists stay where they were.
+                visible: root.opened < 1;
 
                 VerticalLayout {
+                    opacity: 1 - root.opened;
                     width: root.side-width;
                     padding: 8px;
                     spacing: 6px;
@@ -823,7 +912,7 @@ export component MainWindow inherits Window {
                     horizontal-stretch: 1;
                     padding-top: 8px;
                     spacing: 14px;
-                    opacity: root.swapped;
+                    opacity: root.swapped * (1 - root.opened);
                     header := HorizontalLayout {
                         property <bool> small: root.lyrics-open || root.list-kind == ListKind.search;
                         height: self.small ? 44px : 104px;
@@ -859,7 +948,6 @@ export component MainWindow inherits Window {
                             HorizontalLayout {
                                 property <string> count: root.songs-total == 1 ? "1 song" : root.songs-total + " songs";
                                 property <bool> plain: root.message == "" && root.done == "" && !root.loading;
-                                property <string> origin: root.lyrics.length == 0 ? "" : (root.lyrics-online ? "From lrclib.net" : "From your file") + (root.lyrics-synced ? "" : ", without times");
                                 if self.plain && !root.lyrics-open && root.list-kind == ListKind.album: People {
                                     font-size: 13px;
                                     people: root.people-of(root.list-people);
@@ -868,7 +956,7 @@ export component MainWindow inherits Window {
                                 Text {
                                     horizontal-stretch: 1;
                                     text: root.message != "" ? root.message : root.done != "" ? root.done
-                                        : root.lyrics-open ? parent.origin
+                                        : root.lyrics-open ? root.lyrics-origin
                                         : root.loading ? "Loading..."
                                         : root.unlisted || (root.list-kind == ListKind.files && !root.has-folder) ? ""
                                         : root.list-kind == ListKind.artist ? "Artist"
@@ -949,8 +1037,8 @@ export component MainWindow inherits Window {
                         }
                         lyrics-view := LyricsView {
                             visible: root.lyrics-open;
-                            lines: root.lyrics;
-                            number: root.lyrics-number;
+                            lines: root.opened < 1 ? root.lyrics : [];
+                            number: root.opened < 1 ? root.lyrics-number : -1;
                             synced: root.lyrics-synced;
                             current: root.lyrics-line;
                             note: root.lyrics-note;
@@ -988,9 +1076,10 @@ export component MainWindow inherits Window {
                 total: root.total;
                 volume: root.volume;
                 is-file: root.is-file;
-                lyrics-open: root.lyrics-open;
-                toggle-lyrics => { root.lyrics-open = !root.lyrics-open; }
-                open-song => { root.open-link(Link.current-song); }
+                lyrics-open: root.now-open ? root.now-lyrics : root.lyrics-open;
+                toggle-lyrics => { root.toggle-lyrics(); }
+                now-open: root.now-open;
+                toggle-now => { root.now-open = !root.now-open; }
                 toggle-play => { root.toggle-play(); }
                 next => { root.next(); }
                 previous => { root.previous(); }
@@ -1002,6 +1091,36 @@ export component MainWindow inherits Window {
             }
         }
 
+        if root.now-visible: NowPlaying {
+            x: root.now-text-left;
+            y: root.gap;
+            width: root.now-text-width;
+            height: root.now-height;
+            opacity: root.opened;
+            title: root.track-title;
+            artist: root.artist;
+            people: root.is-file ? [] : root.people-of(root.track-people);
+            on-spotify: root.track-uri != "" && !root.is-file;
+            ready: root.ready;
+            open-person(person) => { root.open-playing-artist(person); }
+            open-song => { root.open-link(Link.current-song); }
+            lyrics-open: root.now-lyrics;
+            title-top: root.now-title-top;
+            lyrics-top: root.now-lyrics-top;
+            lyrics: root.lyrics;
+            lyrics-number: root.lyrics-number;
+            lyrics-synced: root.lyrics-synced;
+            lyrics-line: root.lyrics-line;
+            lyrics-note: root.lyrics-note;
+            lyrics-failed: root.lyrics-failed;
+            lyrics-origin: root.lyrics-origin;
+            changed above => { root.now-above = self.above; }
+            changed below => { root.now-below = self.below; }
+            toggle-lyrics => { root.toggle-lyrics(); }
+            choose-line(line) => { root.choose-line(line); }
+            look-again => { root.look-again(); }
+        }
+
         // Rows fade out at the end of a list unless it is scrolled to its end.
         Blend {
             x: root.songs-end.x;
@@ -1011,7 +1130,7 @@ export component MainWindow inherits Window {
             first: root.first-backdrop.songs-end;
             second: root.second-backdrop.songs-end;
             amount: root.blend;
-            opacity: clamp((root.lyrics-open ? lyrics-view.below : songs-view.content-height + songs-view.content-y - songs-view.visible-height) / self.height, 0, 1);
+            opacity: root.now-open ? (root.now-lyrics ? root.opened * clamp(root.now-below / self.height, 0, 1) : 0) : (1 - root.opened) * clamp((root.lyrics-open ? lyrics-view.below : songs-view.content-height + songs-view.content-y - songs-view.visible-height) / self.height, 0, 1);
         }
         Blend {
             x: root.lyrics-top.x;
@@ -1021,7 +1140,7 @@ export component MainWindow inherits Window {
             first: root.first-backdrop.lyrics-top;
             second: root.second-backdrop.lyrics-top;
             amount: root.blend;
-            opacity: root.lyrics-open ? clamp(lyrics-view.above / self.height, 0, 1) : 0;
+            opacity: root.now-open ? (root.now-lyrics ? root.opened * clamp(root.now-above / self.height, 0, 1) : 0) : root.lyrics-open ? (1 - root.opened) * clamp(lyrics-view.above / self.height, 0, 1) : 0;
         }
         Blend {
             x: root.playlists-end.x;
@@ -1031,7 +1150,31 @@ export component MainWindow inherits Window {
             first: root.first-backdrop.playlists-end;
             second: root.second-backdrop.playlists-end;
             amount: root.blend;
-            opacity: clamp((playlists-view.content-height + playlists-view.content-y - playlists-view.visible-height) / self.height, 0, 1);
+            opacity: (1 - root.opened) * clamp((playlists-view.content-height + playlists-view.content-y - playlists-view.visible-height) / self.height, 0, 1);
+        }
+
+        if root.now-visible: IconButton {
+            x: 10px;
+            y: 8px;
+            size: 30px;
+            opacity: root.opened;
+            icon: "\u{e70d}";
+            label: "Back to the list";
+            clicked => { root.now-open = false; }
+        }
+        if root.now-visible: FlyingCover {
+            property <length> bar-x: root.bar.x + 10px;
+            property <length> bar-y: root.bar.y + 10px;
+            way: root.opened;
+            x: self.bar-x + (root.now-cover.x - self.bar-x) * root.opened;
+            y: self.bar-y + (root.now-cover.y - self.bar-y) * root.opened;
+            width: 60px + (root.now-side - 60px) * root.opened;
+            height: self.width;
+            source: root.has-large-cover ? root.large-cover : root.cover;
+            loaded: root.has-large-cover || root.has-cover;
+            last: root.last-large-cover;
+            fresh: root.fresh;
+            clicked => { root.now-open = false; }
         }
     }
 

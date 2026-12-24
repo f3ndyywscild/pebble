@@ -302,6 +302,7 @@ impl<S: Fn(State), P: Fn(String)> Jukebox<S, P> {
             state.title = track.title.clone();
             state.artist = track.artist.clone();
             state.cover_url = track.cover_url.clone();
+            state.large_cover_url = track.cover_url.clone();
             state.duration_ms = if track.duration_ms > 0 { track.duration_ms } else { self.measured };
             state.playing = self.output.is_some();
             state.speed = if state.playing { 1.0 } else { 0.0 };

@@ -17,13 +17,14 @@ mod store;
 use api::{Api, ApiError, Artist, Header, Item, Playlist, Start, Track};
 use covers::{Cache, Cover, Loader};
 use engine::{Engine, Notice, DEVICE_NAME};
+use image::DynamicImage;
 use jukebox::Order;
 use lyrics::{Found, Lyrics, Problem};
 use outputs::Choice;
 use remote::Device;
 use slint::winit_030::{winit, WinitWindowAccessor};
 use slint::{
-    CloseRequestResponse, ComponentHandle, Image, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString,
+    CloseRequestResponse, Color, ComponentHandle, Image, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString,
     VecModel, Weak,
 };
 use soloist::{now_ms, Command, Repeat, State};
@@ -90,6 +91,7 @@ fn main() -> Result<(), slint::PlatformError> {
             let light = !window.global::<Theme>().get_light();
             window.global::<Theme>().set_light(light);
             paint_backdrop(&window, false);
+            show_accents(&window, false);
             match_title_bar(&window);
             if let Ok(before) = before {
                 let from = from.to_physical(window.window().scale_factor());
@@ -115,11 +117,23 @@ fn main() -> Result<(), slint::PlatformError> {
         }
     });
     window.on_revealed(|| OLD_THEME.set(None));
+    show_accents(&window, false);
+
+    let now_lyrics_file = root.join("now_lyrics.txt");
+    window.set_now_lyrics(std::fs::read_to_string(&now_lyrics_file).is_ok_and(|t| t.trim() == "on"));
+    window.on_remember_now_lyrics({
+        let weak = window.as_weak();
+        move || {
+            let on = weak.unwrap().get_now_lyrics();
+            let _ = std::fs::write(&now_lyrics_file, if on { "on" } else { "off" });
+        }
+    });
 
     let (commands, queue) = channel();
     let (orders, order_queue) = channel();
     let (remote, remote_queue) = channel();
     let (current_covers, cover_queue) = channel();
+    let (large_covers, large_cover_queue) = channel();
     let (lyrics_wanted, lyrics_queue) = channel();
     let output = Arc::new(Choice::load(root.join("sound_output.txt")));
     let app = App {
@@ -153,6 +167,8 @@ fn main() -> Result<(), slint::PlatformError> {
         controls: Arc::default(),
         current_covers,
         shown_cover: Arc::default(),
+        large_covers,
+        shown_large_cover: Arc::default(),
         lyrics_wanted,
         lyrics_of: Arc::default(),
         lyrics: Arc::new(lyrics::Finder::new()),
@@ -160,6 +176,7 @@ fn main() -> Result<(), slint::PlatformError> {
         output_change: Arc::default(),
     };
     app.background(move |app| load_current_cover(cover_queue, &app));
+    app.background(move |app| load_large_cover(large_cover_queue, &app));
     app.background(move |app| load_lyrics(lyrics_queue, &app));
     app.start_jukebox(order_queue);
     app.start_remote(remote_queue);
@@ -262,6 +279,9 @@ struct App {
     controls: Arc<Mutex<Controls>>,
     current_covers: Sender<String>,
     shown_cover: Arc<Mutex<String>>,
+    large_covers: Sender<String>,
+    /// The address of the large cover, while it is on screen.
+    shown_large_cover: Arc<Mutex<Option<String>>>,
     lyrics_wanted: Sender<State>,
     /// The song whose lyrics are open, or on their way.
     lyrics_of: Arc<Mutex<Option<SongKey>>>,
@@ -409,7 +429,7 @@ impl App {
             app.ui(move |w| {
                 w.set_busy(false);
                 w.set_loading(false);
-                w.set_lyrics_open(false);
+                show_lists(&w);
                 replace_songs(&w, Vec::new());
                 replace_playlists(&w, Vec::new());
                 w.set_signed_in(false);
@@ -503,7 +523,7 @@ impl App {
         self.ui(move |w| {
             let state = app.current();
             show(&w, &state);
-            app.follow_lyrics(&w, &state);
+            app.follow_song(&w, &state);
             w.set_elsewhere(match app.controls() {
                 Controls::Remote(device) => device.name.into(),
                 _ => SharedString::new(),
@@ -519,10 +539,25 @@ impl App {
         });
     }
 
+    /// Gets what the open views show of the current song.
+    fn follow_song(&self, window: &MainWindow, state: &State) {
+        self.follow_lyrics(window, state);
+        let open = window.get_now_visible() && window.get_shown();
+        let url = open.then(|| state.large_cover_url.clone());
+        let mut shown = self.shown_large_cover.lock().unwrap();
+        if *shown != url {
+            shown.clone_from(&url);
+            match url {
+                Some(url) if !url.is_empty() => _ = self.large_covers.send(url),
+                _ => show_large_cover(window, None),
+            }
+        }
+    }
+
     /// Asks for the words of the current song while they are open, and drops
     /// them when they are not needed.
     fn follow_lyrics(&self, window: &MainWindow, state: &State) {
-        let open = window.get_lyrics_open() && window.get_shown();
+        let open = window.get_lyrics_shown() && window.get_shown();
         let song = open.then(|| key_of(state));
         let mut shown = self.lyrics_of.lock().unwrap();
         if *shown == song {
@@ -706,6 +741,8 @@ impl App {
 
         let weak = self.window.clone();
         window.on_repaint(move || paint_backdrop(&weak.unwrap(), false));
+        let weak = self.window.clone();
+        window.on_repaint_softly(move || paint_backdrop(&weak.unwrap(), true));
 
         let app = self.clone();
         window.on_play_song(move |index| {
@@ -803,7 +840,7 @@ impl App {
                 history.remove(0);
             }
         }
-        self.ui(|w| w.set_lyrics_open(false));
+        self.ui(|w| show_lists(&w));
         self.show_list();
     }
 
@@ -815,7 +852,7 @@ impl App {
             }
             history.pop();
         }
-        self.ui(|w| w.set_lyrics_open(false));
+        self.ui(|w| show_lists(&w));
         self.show_list();
     }
 
@@ -1289,7 +1326,7 @@ impl App {
             }
             *controls = Controls::Remote(device.clone());
             let state = State { connected: true, logged_in: true, active: true, ..state };
-            let _ = app.remote.send(remote::Order::Follow(device, state));
+            let _ = app.remote.send(remote::Order::Follow(device, Box::new(state)));
             drop(controls);
             app.message(String::new());
         });
@@ -1389,7 +1426,7 @@ impl App {
         });
 
         let app = self.clone();
-        window.on_lyrics_toggled(move || app.follow_lyrics(&app.window.unwrap(), &app.current()));
+        window.on_song_view_changed(move || app.follow_song(&app.window.unwrap(), &app.current()));
         let app = self.clone();
         window.on_look_again(move || {
             *app.lyrics_of.lock().unwrap() = None;
@@ -1428,7 +1465,7 @@ impl App {
             let window = app.window.unwrap();
             let state = app.current();
             show_position(&window, &state);
-            app.follow_lyrics(&window, &state);
+            app.follow_song(&window, &state);
             // The window was moved to a screen with another scaling.
             if window.get_shown() && GALLERY.with_borrow(|g| g.scale) != window.window().scale_factor() {
                 paint_backdrop(&window, false);
@@ -1464,7 +1501,7 @@ impl App {
             }
             if window.get_page() == Page::Player {
                 window.set_shown(false);
-                window.invoke_lyrics_toggled();
+                window.invoke_song_view_changed();
                 window.invoke_view_changed();
                 paint_backdrop(&window, false);
             } else {
@@ -1520,6 +1557,10 @@ struct Gallery {
     songs: Range<usize>,
     playlists: Range<usize>,
     backdrop: glass::Backdrop,
+    /// The cover in the large view, and the size it was last fitted to.
+    large: Option<(DynamicImage, u32)>,
+    /// Lets go of the last large cover once the new one hides it.
+    large_blend: slint::Timer,
     /// Counts the painted backdrops, so an old timer never frees a new one.
     painted: u64,
     last_blend: Option<Instant>,
@@ -1551,6 +1592,7 @@ fn paint_backdrop(window: &MainWindow, blend: bool) {
         radius: pane.radius * scale,
     };
     let panes = match window.get_page() {
+        Page::Player if window.get_now_open() => vec![place(window.get_bar())],
         Page::Player => vec![place(window.get_sidebar()), place(window.get_bar())],
         _ => Vec::new(),
     };
@@ -1574,6 +1616,7 @@ fn paint_backdrop(window: &MainWindow, blend: bool) {
         window.set_first_backdrop(backdrop);
     }
     window.set_second_in_front(second);
+    fit_large_cover(window);
     let number = GALLERY.with_borrow_mut(|g| {
         g.painted += 1;
         if blend {
@@ -1595,6 +1638,57 @@ fn paint_backdrop(window: &MainWindow, blend: bool) {
             window.set_second_backdrop(Backdrop::default());
         }
     });
+}
+
+/// Colors the buttons and bars like the cover.
+fn show_accents(window: &MainWindow, softly: bool) {
+    let light = window.global::<Theme>().get_light();
+    let accents = GALLERY.with_borrow(|g| g.backdrop.accents(light));
+    let [accent, text] = accents.map(|[r, g, b]| Color::from_rgb_u8(r, g, b));
+    window.invoke_tint(accent, text, softly);
+}
+
+/// Puts the new cover into the large view, over the last one.
+fn show_large_cover(window: &MainWindow, picture: Option<DynamicImage>) {
+    let last = if picture.is_some() { window.get_large_cover() } else { Image::default() };
+    GALLERY.with_borrow_mut(|g| g.large = picture.map(|p| (p, 0)));
+    fit_large_cover(window);
+    if last.size().width == 0 {
+        return window.set_last_large_cover(last);
+    }
+    window.set_last_large_cover(last);
+    window.invoke_freshen();
+    let weak = window.as_weak();
+    let let_go = move || {
+        if let Some(window) = weak.upgrade() {
+            window.set_last_large_cover(Image::default());
+        }
+    };
+    // Starts over when songs change quickly.
+    GALLERY.with_borrow(|g| g.large_blend.start(slint::TimerMode::SingleShot, BLEND_TIME, let_go));
+}
+
+/// Draws the large cover for the size it has now, unless that is done.
+fn fit_large_cover(window: &MainWindow) {
+    let side = (window.get_now_cover().width * window.window().scale_factor()).round() as u32;
+    GALLERY.with_borrow_mut(|g| match &mut g.large {
+        Some((_, done)) if *done == side => {}
+        Some((picture, done)) => {
+            *done = side;
+            window.set_large_cover(Image::from_rgb8(covers::fit(picture, side)));
+            window.set_has_large_cover(true);
+        }
+        None => {
+            window.set_has_large_cover(false);
+            window.set_large_cover(Image::default());
+        }
+    });
+}
+
+/// Closes what lies over the lists.
+fn show_lists(window: &MainWindow) {
+    window.set_lyrics_open(false);
+    window.set_now_open(false);
 }
 
 trait HasCover: Clone + 'static {
@@ -1891,7 +1985,25 @@ fn load_current_cover(queue: Receiver<String>, app: &App) {
             window.set_has_cover(pixels.is_some());
             GALLERY.with_borrow_mut(|g| g.backdrop = backdrop);
             paint_backdrop(&window, true);
+            show_accents(&window, true);
             window.set_cover(pixels.map(Image::from_rgb8).unwrap_or_default());
+        });
+    }
+}
+
+/// Follows the current song in the large view.
+fn load_large_cover(queue: Receiver<String>, app: &App) {
+    let agent = covers::agent();
+    while let Ok(mut url) = queue.recv() {
+        while let Ok(newer) = queue.try_recv() {
+            url = newer;
+        }
+        let picture = covers::fetch_large(&agent, &url);
+        let shown = app.shown_large_cover.clone();
+        app.ui(move |window| {
+            if shown.lock().unwrap().as_ref() == Some(&url) {
+                show_large_cover(&window, picture);
+            }
         });
     }
 }

@@ -5,6 +5,7 @@ servers of ours, no tracking: Pebble only talks to Spotify and, if you open the
 lyrics on Windows, to lrclib.net.
 
 ![Pebble on Windows](docs/windows.png)
+![The large view of a song](docs/windows-song.png)
 
 ![Pebble on a phone](docs/phone.png)
 
@@ -18,7 +19,10 @@ lyrics on Windows, to lrclib.net.
 - On Windows also your own music files, in a section of their own (see below)
 - On Windows also lyrics that follow the song: the microphone in the bar at the
   bottom, or Ctrl+L (see below)
-- A window drawn without a browser engine, with a light and a dark theme
+- On Windows also a large view of the current song: click the cover in the bar at
+  the bottom or press Ctrl+N, and Esc to go back
+- A window drawn without a browser engine, with a light and a dark theme. On
+  Windows its buttons and bars take their color from the cover
 - Stays in the Windows tray, or in the background of your phone, while music plays
 
 Pebble is not made, endorsed or supported by Spotify. It is a free hobby project
@@ -70,7 +74,8 @@ anybody can add to, so some lyrics are wrong or missing.
 content from other services together with its music, and names lyrics as an
 example. Spotify could therefore block your Client ID or your Soloist key. If you
 do not want to risk that, leave the lyrics closed: Pebble only looks for them
-while they are open.
+while they are open. The large view has its own switch for them. It starts out
+closed and stays the way you leave it.
 
 ## Building it
 

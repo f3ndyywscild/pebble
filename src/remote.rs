@@ -23,7 +23,7 @@ pub struct Device {
 
 pub enum Order {
     /// Follows this device. The state is shown until Spotify tells more.
-    Follow(Device, State),
+    Follow(Device, Box<State>),
     Do(Command),
     /// Something changed there: look soon.
     Look,
@@ -50,6 +50,7 @@ pub fn run(
         match (order, &mut followed) {
             (Err(RecvTimeoutError::Disconnected), _) => return,
             (Ok(Order::Follow(device, state)), _) => {
+                let state = *state;
                 on_state(state.clone());
                 followed = Some((device, state));
                 since = Instant::now();

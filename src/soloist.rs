@@ -36,6 +36,8 @@ pub struct State {
     /// The same artists one by one, see `api::pack`.
     pub people: String,
     pub cover_url: String,
+    /// The same picture for the large view.
+    pub large_cover_url: String,
     pub duration_ms: u64,
     pub position_ms: u64,
     /// Wall clock time (Unix ms) at which `position_ms` was correct.
@@ -118,7 +120,10 @@ impl State {
         self.artist = api::names(&artists);
         self.people = api::pack(&artists);
         self.duration_ms = info["playback"]["duration_ms"].as_u64().unwrap_or(0);
-        self.cover_url = pick_cover(&info["visual_identity"]["cover"]);
+        let covers = &info["visual_identity"]["cover"];
+        // The medium one is drawn small, so larger ones waste memory.
+        self.cover_url = pick_cover(covers, ["default", "small", "large"]);
+        self.large_cover_url = pick_cover(covers, ["large", "default", "small"]);
     }
 
     fn set_position(&mut self, position: &Value) {
@@ -148,10 +153,10 @@ impl State {
     }
 }
 
-/// Prefers the medium image: it is drawn small, so larger ones waste memory.
-fn pick_cover(covers: &Value) -> String {
+/// Takes the first of these sizes there is.
+fn pick_cover(covers: &Value, sizes: [&str; 3]) -> String {
     let covers = covers.as_array().map(Vec::as_slice).unwrap_or_default();
-    ["default", "small", "large"]
+    sizes
         .iter()
         .find_map(|size| covers.iter().find(|c| c["size"] == *size))
         .or_else(|| covers.first())
@@ -339,7 +344,7 @@ mod tests {
 
     #[test]
     fn rejects_covers_that_are_not_https() {
-        assert_eq!(pick_cover(&json!([{"url": "file:///x", "size": "default"}])), "");
+        assert_eq!(pick_cover(&json!([{"url": "file:///x", "size": "default"}]), ["default", "small", "large"]), "");
     }
 
     /// Plays the part of Soloist: connects, takes a command, drops the

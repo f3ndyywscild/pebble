@@ -56,6 +56,31 @@ const LIGHT_FROM: [f32; 2] = [-0.5, -0.866];
 
 type Color = [f32; 3];
 
+/// The main color while there is no cover: the purple of the icon.
+const NO_COVER: Color = [0.72, 0.58, 1.0];
+
+/// How much light a color value gives off, both from 0 to 1.
+fn linear(c: f32) -> f32 {
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn encoded(light: f32) -> f32 {
+    if light <= 0.0031308 {
+        light * 12.92
+    } else {
+        1.055 * light.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+/// How bright a color looks, given how much light it gives off.
+fn luminance([r, g, b]: Color) -> f32 {
+    0.2126 * r + 0.7152 * g + 0.0722 * b
+}
+
 /// A glass pane in physical pixels.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Pane {
@@ -112,6 +137,26 @@ impl Backdrop {
         }
         let high = sum.iter().copied().fold(0.0, f32::max);
         sum.map(|total| total / high)
+    }
+
+    /// The color of the cover for buttons and bars, and a stronger one for text.
+    /// Each is as bright as it takes to stand out on every background of the
+    /// theme, which the tests check.
+    pub fn accents(&self, light: bool) -> [[u8; 3]; 2] {
+        let main = if self.cover.is_empty() { NO_COVER } else { self.main_color() };
+        let low = main.iter().copied().fold(1.0, f32::min);
+        // Covers without a color get white or black, not a dull gray.
+        let colorful = ((1.0 - low) / 0.3).min(1.0);
+        let color = main.map(|c| linear((1.0 - (1.0 - c) * 1.35).max(0.0)));
+        let own = luminance(color);
+        let goals = if light { [(0.07, 0.012), (0.030, 0.012)] } else { [(0.45, 0.86), (0.69, 1.0)] };
+        goals.map(|(goal, gray)| {
+            let goal = gray + (goal - gray) * colorful;
+            // Darker by dimming it, brighter by adding white.
+            let color =
+                color.map(|c| if goal <= own { c * goal / own } else { c + (1.0 - c) * (goal - own) / (1.0 - own) });
+            color.map(|c| (encoded(c) * 255.0).round() as u8)
+        })
     }
 
     fn cells(&self, look: &Look) -> Cells {
@@ -382,16 +427,9 @@ mod tests {
         pixels
     }
 
-    fn luminance(color: [f32; 3]) -> f32 {
-        let [r, g, b] = color.map(|c| {
-            let c = c / 255.0;
-            if c <= 0.04045 {
-                c / 12.92
-            } else {
-                ((c + 0.055) / 1.055).powf(2.4)
-            }
-        });
-        0.2126 * r + 0.7152 * g + 0.0722 * b
+    fn contrast(a: Color, b: Color) -> f32 {
+        let [a, b] = [a, b].map(|color| luminance(color.map(|c| linear(c / 255.0))));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
     }
 
     #[test]
@@ -399,22 +437,29 @@ mod tests {
         // Theme.muted, Theme.dim and Theme.selected in widgets.slint: strengths
         // of the same color. Pointing at a row changes it less than selecting it.
         let dark = (false, [255.0, 255.0, 255.0], 0.75, 0.55, 0.12);
-        let light = (true, [23.0, 21.0, 28.0], 0.78, 0.6, 0.08);
+        let light = (true, [23.0, 21.0, 28.0], 0.8, 0.6, 0.08);
         let over = |back: Color, (color, strength): (Color, f32)| -> Color {
             std::array::from_fn(|c| back[c] + (color[c] - back[c]) * strength)
         };
-        let covers: [fn(u32, u32) -> [u8; 3]; 6] = [
+        let covers: [fn(u32, u32) -> [u8; 3]; 9] = [
             |_, _| [255, 255, 255],
             |_, _| [255, 255, 0],
             |_, _| [0, 255, 255],
             |x, y| if (x / 10 + y / 10) % 2 == 0 { [255, 255, 255] } else { [0, 0, 0] },
             |x, _| [(x * 4) as u8, 255, 0],
             |_, _| [0, 0, 0],
+            |_, _| [255, 0, 0],
+            |_, _| [0, 0, 255],
+            |x, _| if x < 30 { [90, 20, 130] } else { [250, 230, 160] },
         ];
         let mut backdrops: Vec<_> = covers.into_iter().map(|c| Backdrop::new(&cover(c))).collect();
         backdrops.push(Backdrop::default());
         for (is_light, color, muted, dim, selected) in [dark, light] {
             for (n, backdrop) in backdrops.iter().enumerate() {
+                let accents = backdrop.accents(is_light).map(|a| a.map(f32::from));
+                // What is written on the main buttons: Theme.on-accent.
+                let written = if is_light { [255.0; 3] } else { [23.0, 21.0, 28.0] };
+                assert!(contrast(accents[0], written) >= 4.5, "light {is_light}, cover {n}: {accents:?}");
                 let picture = paint(backdrop, is_light, 240, 160, 1.0, &[PANE]);
                 for (i, p) in picture.as_slice().iter().enumerate() {
                     let (x, y) = ((i % 240) as f32 + 0.5, (i / 240) as f32 + 0.5);
@@ -426,11 +471,17 @@ mod tests {
                     for back in [plain, over(plain, (color, selected))] {
                         // Large text may stand out less.
                         for (strength, enough) in [(muted, 4.5), (dim, 3.0)] {
-                            let (a, b) = (luminance(over(back, (color, strength))), luminance(back));
-                            let contrast = (a.max(b) + 0.05) / (a.min(b) + 0.05);
+                            let contrast = contrast(over(back, (color, strength)), back);
                             assert!(
                                 contrast >= enough,
                                 "light {is_light}, cover {n} at {x},{y}: {back:?} gives {contrast}"
+                            );
+                        }
+                        for (accent, enough) in accents.into_iter().zip([3.0, 4.5]) {
+                            let contrast = contrast(accent, back);
+                            assert!(
+                                contrast >= enough,
+                                "light {is_light}, cover {n} at {x},{y}: {accent:?} on {back:?} gives {contrast}"
                             );
                         }
                     }

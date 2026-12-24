@@ -42,6 +42,7 @@ const SEARCHES: usize = 20;
 /// Smallest widths that still look sharp in a list and above a list.
 const SMALL_COVER: u64 = 60;
 const LARGE_COVER: u64 = 200;
+const HUGE_COVER: u64 = 600;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Artist {
@@ -1165,6 +1166,7 @@ fn parse_player(player: &Value) -> Option<(Device, State)> {
         state.people = pack(&track.artists);
         state.artist = track.artist;
         state.cover_url = track.cover_url;
+        state.large_cover_url = pick_image(&item["album"]["images"], HUGE_COVER);
     }
     Some((device, state))
 }

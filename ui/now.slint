@@ -1,0 +1,145 @@
+import { Cover, IconButton, People, Person, TextButton, Theme } from "widgets.slint";
+import { LyricLine, LyricsView } from "lyrics.slint";
+
+// Everything about the current song but its cover, which FlyingCover shows.
+export component NowPlaying inherits Rectangle {
+    in property <string> title;
+    in property <string> artist;
+    in property <[Person]> people;
+    in property <bool> on-spotify;
+    in property <bool> ready;
+    callback open-person(Person);
+    callback open-song();
+
+    in property <bool> lyrics-open;
+    // Where the title is while the lyrics are open, and where they start.
+    in property <length> title-top;
+    in property <length> lyrics-top;
+    in property <[LyricLine]> lyrics;
+    in property <int> lyrics-number;
+    in property <bool> lyrics-synced;
+    in property <int> lyrics-line;
+    in property <string> lyrics-note;
+    in property <bool> lyrics-failed;
+    in property <string> lyrics-origin;
+    out property <length> above: view.above;
+    out property <length> below: view.below;
+    callback toggle-lyrics();
+    callback choose-line(int);
+    callback look-again();
+
+    // The song moves up to make room for its words.
+    property <float> raised: root.lyrics-open ? 1 : 0;
+    animate raised { duration: 350ms; easing: cubic-bezier(0.3, 0, 0.1, 1); }
+
+    head := VerticalLayout {
+        x: 0;
+        y: ((root.height - self.height) / 2) * (1 - root.raised) + root.title-top * root.raised;
+        width: root.width;
+        height: self.preferred-height;
+        spacing: 4px;
+        Text {
+            text: root.title != "" ? root.title : "Nothing playing";
+            font-family: "Segoe UI Variable Display";
+            font-size: 32px;
+            font-weight: 600;
+            color: Theme.text;
+            wrap: root.lyrics-open ? no-wrap : word-wrap;
+            overflow: elide;
+            max-height: root.lyrics-open ? 44px : 132px;
+        }
+        if root.people.length > 0: People {
+            font-size: 16px;
+            people: root.people;
+            chosen(person) => { root.open-person(person); }
+        }
+        if root.people.length == 0: Text {
+            text: root.title != "" ? root.artist : "Pick a song to start";
+            font-size: 16px;
+            color: Theme.muted;
+            overflow: elide;
+        }
+        HorizontalLayout {
+            padding-top: 10px;
+            spacing: 8px;
+            alignment: start;
+            TextButton {
+                text: root.lyrics-open ? "Hide lyrics" : "Lyrics";
+                icon: "\u{e720}";
+                clicked => { root.toggle-lyrics(); }
+            }
+            if root.on-spotify: TextButton {
+                text: "Open in Spotify";
+                icon: "\u{e8a7}";
+                clicked => { root.open-song(); }
+            }
+            if root.lyrics-open: Text {
+                text: root.lyrics-origin;
+                font-size: 12px;
+                color: Theme.muted;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+        }
+    }
+    view := LyricsView {
+        // Lines have room around them to light up; their text is in line with the title.
+        x: -14px;
+        width: root.width + 14px;
+        y: root.lyrics-top;
+        height: root.height - self.y;
+        visible: root.lyrics-open;
+        opacity: root.raised;
+        lines: root.lyrics;
+        number: root.lyrics-number;
+        synced: root.lyrics-synced;
+        current: root.lyrics-line;
+        note: root.lyrics-note;
+        failed: root.lyrics-failed;
+        ready: root.ready;
+        chosen(line) => { root.choose-line(line); }
+        look-again => { root.look-again(); }
+    }
+}
+
+// The cover on its way between the bar and the large view.
+export component FlyingCover inherits Rectangle {
+    // 0 in the bar, 1 in the large view.
+    in property <float> way;
+    in property <image> source;
+    in property <bool> loaded;
+    // The cover of the song before; the new one appears over it.
+    in property <image> last;
+    in property <float> fresh: 1;
+    callback clicked();
+
+    accessible-role: button;
+    accessible-label: "Back to the list";
+    accessible-action-default => { root.clicked(); }
+
+    border-radius: 12px + 10px * root.way;
+    background: Theme.background;
+    drop-shadow-color: Theme.light ? #17151c59 : #0000008c;
+    drop-shadow-blur: 36px * root.way;
+    drop-shadow-offset-y: 14px * root.way;
+
+    if root.fresh < 1: Cover {
+        width: 100%;
+        height: 100%;
+        border-radius: root.border-radius;
+        source: root.last;
+        loaded: root.last.width > 0;
+    }
+    Cover {
+        width: 100%;
+        height: 100%;
+        opacity: root.fresh;
+        border-radius: root.border-radius;
+        source: root.source;
+        loaded: root.loaded;
+    }
+    TouchArea {
+        mouse-cursor: MouseCursor.pointer;
+        clicked => { root.clicked(); }
+    }
+}

@@ -1,6 +1,7 @@
 //! Cover pictures: loaded in the background and kept in a small cache.
 
 use crate::files;
+use image::{imageops::FilterType, DynamicImage};
 use slint::{Image, Rgb8Pixel, SharedPixelBuffer};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Condvar, Mutex};
@@ -9,6 +10,8 @@ use std::time::Duration;
 const TIMEOUT: Duration = Duration::from_secs(8);
 const WORKERS: usize = 3;
 const CACHE_LIMIT: usize = 160;
+/// Spotify has none larger, and covers in files can be huge.
+const LARGEST: u32 = 640;
 
 pub type Pixels = SharedPixelBuffer<Rgb8Pixel>;
 
@@ -23,14 +26,39 @@ pub fn agent() -> ureq::Agent {
     ureq::Agent::config_builder().timeout_global(Some(TIMEOUT)).build().into()
 }
 
-pub fn fetch(agent: &ureq::Agent, cover: &Cover) -> Option<Pixels> {
-    let bytes = match files::path_of(&cover.url) {
+/// Gets a picture and changes it while its original is still at hand.
+fn load<T>(agent: &ureq::Agent, url: &str, change: impl FnOnce(DynamicImage) -> T) -> Option<T> {
+    let bytes = match files::path_of(url) {
         Some(path) => files::cover(path)?,
-        None => agent.get(&cover.url).call().ok()?.body_mut().read_to_vec().ok()?,
+        None => agent.get(url).call().ok()?.body_mut().read_to_vec().ok()?,
     };
-    let picture =
-        files::careful(|| Some(image::load_from_memory(&bytes).ok()?.thumbnail(cover.size, cover.size).to_rgb8()))?;
-    Some(SharedPixelBuffer::clone_from_slice(picture.as_raw(), picture.width(), picture.height()))
+    files::careful(|| Some(change(image::load_from_memory(&bytes).ok()?)))
+}
+
+fn pixels(picture: DynamicImage) -> Pixels {
+    let picture = picture.into_rgb8();
+    SharedPixelBuffer::clone_from_slice(picture.as_raw(), picture.width(), picture.height())
+}
+
+pub fn fetch(agent: &ureq::Agent, cover: &Cover) -> Option<Pixels> {
+    load(agent, &cover.url, |picture| pixels(picture.thumbnail(cover.size, cover.size)))
+}
+
+/// A cover for the large view, to be fitted to it.
+pub fn fetch_large(agent: &ureq::Agent, url: &str) -> Option<DynamicImage> {
+    load(agent, url, |picture| {
+        let picture = if picture.width().max(picture.height()) > LARGEST {
+            picture.resize(LARGEST, LARGEST, FilterType::Triangle)
+        } else {
+            picture
+        };
+        picture.into_rgb8().into()
+    })
+}
+
+/// The picture as large as it fits into a square with sides of this length.
+pub fn fit(picture: &DynamicImage, side: u32) -> Pixels {
+    pixels(picture.resize(side.max(1), side.max(1), FilterType::Triangle))
 }
 
 #[derive(Default)]
@@ -118,6 +146,15 @@ impl Cache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn large_covers_fill_the_square_and_keep_their_shape() {
+        let picture = DynamicImage::new_rgb8(300, 150);
+        for (side, size) in [(600, (600, 300)), (100, (100, 50)), (0, (1, 1))] {
+            let pixels = fit(&picture, side);
+            assert_eq!((pixels.width(), pixels.height()), size);
+        }
+    }
 
     fn cover(n: usize) -> Cover {
         Cover { url: n.to_string(), size: 40 }
