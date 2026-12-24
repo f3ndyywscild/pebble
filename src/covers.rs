@@ -69,10 +69,7 @@ impl Loader {
         let (queue, changed) = &*self.shared;
         let mut queue = queue.lock().unwrap();
         let mut seen = HashSet::new();
-        queue.waiting = covers
-            .into_iter()
-            .filter(|c| !queue.loading.contains(c) && seen.insert(c.clone()))
-            .collect();
+        queue.waiting = covers.into_iter().filter(|c| !queue.loading.contains(c) && seen.insert(c.clone())).collect();
         changed.notify_all();
     }
 }

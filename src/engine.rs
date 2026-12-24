@@ -1,7 +1,7 @@
 //! Downloads Spotify Soloist and keeps it running while Pebble is open.
 
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Cursor, Read, Write};
+use std::io::{BufRead, BufReader, Cursor, ErrorKind, Read, Write};
 use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -15,12 +15,15 @@ pub const DEVICE_NAME: &str = "Pebble";
 const DOWNLOAD_URL: &str = "https://soloist-builds.spotifycdn.com/soloist_release_windows_x86_64.zip";
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(300);
 const LARGEST_DOWNLOAD: u64 = 200 * 1024 * 1024;
+const LARGEST_PROGRAM: u64 = 500 * 1024 * 1024;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// Soloist builds stop working 90 days after they were made.
 const EXIT_EXPIRED: i32 = 10;
 const MAX_QUICK_EXITS: u32 = 5;
 const QUICK_EXIT: Duration = Duration::from_secs(30);
 const UPDATE_RETRY: Duration = Duration::from_secs(60);
+const SETUP_CHECK: Duration = Duration::from_millis(500);
+const DELETE_PATIENCE: Duration = Duration::from_secs(3);
 
 /// What Soloist logs when Spotify does not accept the user's key.
 const KEY_REFUSED: &str = "login failed while API key is configured";
@@ -74,18 +77,38 @@ impl Engine {
     /// is stopped first; `run` starts it again afterwards.
     pub fn set_up(&self, key: &str) -> Result<(), String> {
         let _setup = self.setup.lock().unwrap();
+        self.stop();
+        self.install()?;
+        self.save_key(key)
+    }
+
+    /// Stops Soloist and deletes everything it has: its key, its sign-in and
+    /// the songs it keeps. `run` goes on after the next `set_up`.
+    pub fn forget(&self) -> Result<(), String> {
+        let _setup = self.setup.lock().unwrap();
+        self.stop();
+        let deadline = Instant::now() + DELETE_PATIENCE;
+        loop {
+            match fs::remove_dir_all(&self.folder) {
+                Ok(()) => return Ok(()),
+                Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+                Err(e) if Instant::now() > deadline => return Err(format!("Could not delete Soloist's data: {e}")),
+                // Windows, or a virus scanner, may still hold a file.
+                Err(_) => std::thread::sleep(Duration::from_millis(100)),
+            }
+        }
+    }
+
+    fn stop(&self) {
         if let Some(child) = self.child.lock().unwrap().as_mut() {
             self.stopped_for_setup.store(true, SeqCst);
             let _ = child.kill();
             let _ = child.wait();
         }
-        self.install()?;
-        self.save_key(key)
     }
 
     fn install(&self) -> Result<(), String> {
-        let agent: ureq::Agent =
-            ureq::Agent::config_builder().timeout_global(Some(DOWNLOAD_TIMEOUT)).build().into();
+        let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(DOWNLOAD_TIMEOUT)).build().into();
         let archive = agent
             .get(DOWNLOAD_URL)
             .call()
@@ -134,6 +157,10 @@ impl Engine {
         };
         let mut quick_exits = 0;
         while quick_exits < MAX_QUICK_EXITS {
+            // After signing out there is nothing to run until the next setup.
+            while !self.is_ready() {
+                std::thread::sleep(SETUP_CHECK);
+            }
             let started = Instant::now();
             let code = self.run_once(&job, &report);
             if self.stopped_for_setup.swap(false, SeqCst) {
@@ -158,6 +185,10 @@ impl Engine {
 
     fn update(&self) -> Result<(), String> {
         let _setup = self.setup.lock().unwrap();
+        // Signed out while waiting to try again.
+        if !self.is_ready() {
+            return Ok(());
+        }
         self.install()
     }
 
@@ -234,11 +265,13 @@ fn unpack(archive: &[u8], target: &Path) -> Result<(), String> {
     let broken = |e: &dyn std::fmt::Display| format!("The Soloist download is damaged: {e}");
     let mut zip = zip::ZipArchive::new(Cursor::new(archive)).map_err(|e| broken(&e))?;
     for i in 0..zip.len() {
-        let mut entry = zip.by_index(i).map_err(|e| broken(&e))?;
+        let entry = zip.by_index(i).map_err(|e| broken(&e))?;
         // Only the program is taken, and never to a path chosen by the archive.
-        if entry.name().rsplit(['/', '\\']).next() == Some("soloist.exe") {
+        let is_program = entry.name().map_err(|e| broken(&e))?.rsplit(['/', '\\']).next() == Some("soloist.exe");
+        if is_program {
             let mut file = File::create(target).map_err(|e| broken(&e))?;
-            std::io::copy(&mut entry, &mut file).map_err(|e| broken(&e))?;
+            // A program that was cut off here fails the check of its signature.
+            std::io::copy(&mut entry.take(LARGEST_PROGRAM), &mut file).map_err(|e| broken(&e))?;
             return Ok(());
         }
     }
@@ -298,9 +331,25 @@ mod tests {
     }
 
     #[test]
+    fn forgetting_deletes_the_key_and_the_sign_in() {
+        let root = std::env::temp_dir().join(format!("pebble-forget-{}", std::process::id()));
+        let engine = Engine::new(&root);
+        assert_eq!(engine.forget(), Ok(()), "nothing to delete is fine");
+        fs::create_dir_all(engine.data_dir()).unwrap();
+        for file in ["soloist.exe", "key-saved", "paired", "data/session"] {
+            fs::write(engine.folder.join(file), "").unwrap();
+        }
+        assert!(engine.is_ready() && engine.is_paired());
+        assert_eq!(engine.forget(), Ok(()));
+        assert!(!engine.folder.exists() && !engine.is_ready() && !engine.is_paired());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn notices_a_refused_key_in_the_log() {
         let refusals = std::cell::Cell::new(0);
-        let log = b"I ready\n\xff\xfe odd bytes\nW [/f:628 ] login failed while API key is configured (action_id=1)\nI end";
+        let log =
+            b"I ready\n\xff\xfe odd bytes\nW [/f:628 ] login failed while API key is configured (action_id=1)\nI end";
         watch_log(&log[..], || refusals.set(refusals.get() + 1));
         assert_eq!(refusals.get(), 1);
         watch_log(&b"I waiting for login\n"[..], || refusals.set(9));

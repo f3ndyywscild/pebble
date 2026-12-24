@@ -4,14 +4,14 @@
 // Needs Node and a JDK (17 or newer). The first run downloads about 215 MB.
 
 import { createHash } from 'node:crypto';
-import { cp, mkdir, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { cp, mkdir, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { homedir } from 'node:os';
-import { delimiter, join, relative } from 'node:path';
+import { delimiter, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '0.5.0';
-const VERSION_CODE = 5;
+const VERSION = '0.6.0';
+const VERSION_CODE = 6;
 const MIN_SDK = 26;
 const TARGET_SDK = 35;
 
@@ -58,9 +58,6 @@ await mkdir(join(out, 'classes'), { recursive: true });
 // The page. The service worker is only for browsers.
 const assets = join(out, 'assets');
 await cp(join(here, '../web'), join(assets, 'web'), { recursive: true, filter: (file) => !/sw\.js$|\.webmanifest$|\.png$/.test(file) });
-// Saves typing it on the phone. A Client ID is public: every sign-in shows it.
-const clientId = (await readFile(join(homedir(), '.pebble', 'client_id.txt'), 'utf8').catch(() => '')).trim();
-if (/^[0-9a-f]{32}$/i.test(clientId)) await writeFile(join(assets, 'client_id.txt'), clientId);
 
 run('jar', '--extract', '--file', aapt);
 const aapt2 = join(out, 'aapt2.exe');
@@ -80,9 +77,12 @@ const packed = (await readdir(assets, { recursive: true, withFileTypes: true }))
   .map((entry) => relative(out, join(entry.parentPath, entry.name)));
 run('jar', '--update', '--no-manifest', '--file', 'app.apk', 'classes.dex', ...packed);
 
-// The usual debug key of this computer, so that a newer build updates the app.
-const keystore = join(homedir(), '.android', 'debug.keystore');
-if (!(await exists(keystore))) {
+// A key of your own for apps that others get, else the usual debug key of this
+// computer. An update only installs over an app with the same key.
+const ownKey = process.env.PEBBLE_KEYSTORE;
+if (ownKey && !process.env.PEBBLE_KEYSTORE_PASSWORD) throw new Error('PEBBLE_KEYSTORE needs PEBBLE_KEYSTORE_PASSWORD.');
+const keystore = ownKey ? resolve(ownKey) : join(homedir(), '.android', 'debug.keystore');
+if (!ownKey && !(await exists(keystore))) {
   await mkdir(join(homedir(), '.android'), { recursive: true });
   run('keytool', '-genkeypair', '-keystore', keystore, '-storepass', 'android', '-keypass', 'android', '-alias', 'androiddebugkey',
     '-keyalg', 'RSA', '-keysize', '2048', '-validity', '10000', '-dname', 'CN=Android Debug,O=Android,C=US');
@@ -90,4 +90,5 @@ if (!(await exists(keystore))) {
 const apk = join(here, 'Pebble.apk');
 await rm(apk, { force: true });
 run('java', '-cp', [apksig, here].join(delimiter), join(here, 'Sign.java'), 'app.apk', apk, keystore);
-console.log(`Built ${apk} (${Math.round((await stat(apk)).size / 1024)} KB)${clientId ? ', with your Client ID filled in' : ''}`);
+console.log(`Built ${apk} (${Math.round((await stat(apk)).size / 1024)} KB)`);
+if (!ownKey) console.log('Signed with a debug key: fine for your own phone, not for giving it to others.');

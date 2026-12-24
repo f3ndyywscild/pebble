@@ -176,13 +176,14 @@ public final class MainActivity extends Activity {
                 try {
                     receive(new JSONObject(message.getData()));
                 } catch (JSONException broken) {
-                    Log.w(TAG, "Unreadable message from the page", broken);
+                    // The exception quotes the message, which may hold the sign-in.
+                    Log.w(TAG, "Unreadable message from the page");
                 }
             }
         });
         web.postWebMessage(new WebMessage("pebble", new WebMessagePort[] {ports[1]}), Uri.parse(ORIGIN));
         try {
-            send(new JSONObject().put("t", "init").put("saved", vault.load().put("suggested", suggestedClientId())));
+            send(new JSONObject().put("t", "init").put("saved", vault.load()));
         } catch (JSONException impossible) {
             throw new IllegalStateException(impossible);
         }
@@ -270,16 +271,6 @@ public final class MainActivity extends Activity {
             startActivity(intent);
         } catch (ActivityNotFoundException e) {
             Log.w(TAG, "No browser", e);
-        }
-    }
-
-    /** The build can pack the Client ID of whoever builds the app, to save typing it. */
-    private String suggestedClientId() {
-        try (InputStream file = getAssets().open("client_id.txt")) {
-            byte[] bytes = new byte[32];
-            return file.read(bytes) == 32 ? new String(bytes, "US-ASCII") : "";
-        } catch (IOException none) {
-            return "";
         }
     }
 

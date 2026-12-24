@@ -32,11 +32,7 @@ pub fn valid_client_id(id: &str) -> bool {
 
 /// Opens the browser and waits for the user to approve. `cancelled` lets a
 /// newer attempt replace this one.
-pub fn sign_in(
-    agent: &ureq::Agent,
-    client_id: &str,
-    cancelled: impl Fn() -> bool,
-) -> Result<Tokens, AuthError> {
+pub fn sign_in(agent: &ureq::Agent, client_id: &str, cancelled: impl Fn() -> bool) -> Result<Tokens, AuthError> {
     let verifier = random_text()?;
     let state = random_text()?;
     // Spotify accepts any port on 127.0.0.1 for PKCE, so a busy port is fine.
@@ -75,22 +71,14 @@ pub fn refresh(agent: &ureq::Agent, client_id: &str, refresh: &str) -> Result<To
     )
 }
 
-fn request_tokens(
-    agent: &ureq::Agent,
-    form: &[(&str, &str)],
-    old_refresh: &str,
-) -> Result<Tokens, AuthError> {
+fn request_tokens(agent: &ureq::Agent, form: &[(&str, &str)], old_refresh: &str) -> Result<Tokens, AuthError> {
     let mut response = agent
         .post(TOKEN_URL)
         .send_form(form.iter().copied())
         .map_err(|e| AuthError::Other(format!("Could not reach Spotify: {e}")))?;
     let status = response.status().as_u16();
-    let body: Value = response
-        .body_mut()
-        .read_to_string()
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default();
+    let body: Value =
+        response.body_mut().read_to_string().ok().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default();
     if status != 200 {
         let reason = body["error_description"].as_str().unwrap_or("unknown reason");
         let message = format!("Spotify refused the sign-in ({status}): {reason}");
@@ -113,11 +101,7 @@ fn request_tokens(
     })
 }
 
-fn wait_for_code(
-    listener: &TcpListener,
-    state: &str,
-    cancelled: impl Fn() -> bool,
-) -> Result<String, AuthError> {
+fn wait_for_code(listener: &TcpListener, state: &str, cancelled: impl Fn() -> bool) -> Result<String, AuthError> {
     listener.set_nonblocking(true).map_err(|e| AuthError::Other(e.to_string()))?;
     let deadline = Instant::now() + SIGN_IN_LIMIT;
     while Instant::now() < deadline {

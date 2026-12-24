@@ -143,7 +143,8 @@ impl Backdrop {
 /// The backdrop in the colors of a theme.
 struct Cells(Vec<Color>);
 
-impl Cells {    /// The four cells around a place and how much each counts (cubic B-spline,
+impl Cells {
+    /// The four cells around a place and how much each counts (cubic B-spline,
     /// so no cell borders show).
     fn weights(place: f32) -> [(usize, f32); 4] {
         let place = place.clamp(0.0, 1.0) * GRID as f32 - 0.5;
@@ -240,8 +241,7 @@ fn paint_line(
     let (width, height) = (line.len() as f32, height as f32);
     let reach = (SHADOW_SIZE + SHADOW_DROP) * scale;
     let py = y as f32 + 0.5;
-    let near: Vec<&Pane> =
-        panes.iter().filter(|p| py > p.y - reach && py < p.y + p.height + reach).collect();
+    let near: Vec<&Pane> = panes.iter().filter(|p| py > p.y - reach && py < p.y + p.height + reach).collect();
     let cells = backdrop.line(py / height);
     for (x, pixel) in line.iter_mut().enumerate() {
         let px = x as f32 + 0.5;
@@ -255,7 +255,8 @@ fn paint_line(
                 color = color.map(|c| c * (1.0 - look.shadow * fade * fade));
             }
             if covered > 0.0 {
-                let glass = through_glass(backdrop, look, color, [px, py], [width, height], -distance / scale, out, scale);
+                let glass =
+                    through_glass(backdrop, look, color, [px, py], [width, height], -distance / scale, out, scale);
                 color = std::array::from_fn(|i| color[i] + (glass[i] - color[i]) * covered);
             }
         }
@@ -343,7 +344,11 @@ mod tests {
     fn luminance(color: [f32; 3]) -> f32 {
         let [r, g, b] = color.map(|c| {
             let c = c / 255.0;
-            if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+            if c <= 0.04045 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
         });
         0.2126 * r + 0.7152 * g + 0.0722 * b
     }

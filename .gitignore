@@ -1,3 +1,15 @@
+# Built files
 /target
+/dist
 /Pebble.exe
-.env
+*.apk
+
+# Never commit these: keys, sign-ins and what Pebble and Soloist store
+.env*
+*.jks
+*.keystore
+*.p12
+*.pem
+client_id.txt
+.pebble/
+soloist/

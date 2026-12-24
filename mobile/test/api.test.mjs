@@ -145,6 +145,19 @@ test('only a refusal ends the sign-in, not a bad connection', async () => {
   assert.equal(signedIn.signedIn, false);
 });
 
+test('a late refresh does not undo signing out', async () => {
+  for (const answer of [[200, { access_token: 'a1', refresh_token: 'new' }], [400, { error_description: 'revoked' }]]) {
+    const platform = store({ client: 'c', refresh: 'old' });
+    const signedIn = new Session(platform);
+    serve(answer);
+    const late = signedIn.token();
+    signedIn.signOut();
+    await assert.rejects(late, SignedOut);
+    assert.equal(platform.values.refresh, null);
+    await assert.rejects(signedIn.token(), SignedOut);
+  }
+});
+
 test('small helpers', () => {
   assert.deepEqual([0, 65_999, 3_600_000].map(clock), ['0:00', '1:05', '60:00']);
   assert.equal(songLink('spotify:track:abc1'), 'https://open.spotify.com/track/abc1');

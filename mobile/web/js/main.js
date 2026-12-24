@@ -274,12 +274,17 @@ const playAll = (shuffle) => attempt(() => {
 $('play-all').onclick = playAll(false);
 $('shuffle-all').onclick = playAll(true);
 
+let latestPlaylists = 0;
+
 async function loadPlaylists() {
+  const number = ++latestPlaylists;
   $('playlists-nothing').hidden = true;
   $('playlists').hidden = false;
   try {
-    playlists.replace(await api.playlists());
+    const found = await api.playlists();
+    if (number === latestPlaylists) playlists.replace(found);
   } catch (error) {
+    if (number !== latestPlaylists) return;
     if (error instanceof SignedOut) return report(error);
     $('playlists-nothing').hidden = false;
     $('playlists').hidden = true;
@@ -490,6 +495,8 @@ $('close-sheet').onclick = () => closeView('sheet');
 
 $('open-devices').onclick = attempt(async () => {
   $('device-list').replaceChildren();
+  $('sign-out').classList.remove('primary');
+  $('sign-out').textContent = 'Sign out';
   say(''); // It would cover the list, which gives the reason too.
   openView('devices');
   const show = (devices) => $('device-list').replaceChildren(...devices.map((device) => {
@@ -512,6 +519,13 @@ $('close-devices').onclick = () => closeView('devices');
 $('devices').onclick = (event) => { if (event.target === $('devices')) closeView('devices'); };
 $('open-spotify').onclick = () => platform.browse('https://open.spotify.com/');
 
+/** The first tap only asks. */
+$('sign-out').onclick = () => {
+  const button = $('sign-out');
+  if (!button.classList.toggle('primary')) return signOut();
+  button.textContent = 'Really sign out?';
+};
+
 // ----------------------------------------------------------------- sign-in
 
 let latestSignIn = 0;
@@ -520,8 +534,24 @@ function showSetup() {
   if (views.length) history.go(-views.length);
   $('app').hidden = true;
   $('setup').hidden = false;
-  $('client-id').value ||= session.clientId || platform.load('suggested') || '';
+  $('client-id').value ||= session.clientId;
   $('redirect').textContent = platform.redirectHint;
+}
+
+function signOut() {
+  // Nothing on the way may still arrive.
+  latestList++;
+  latestPlaylists++;
+  loading = false;
+  list = { ...LIKED };
+  lastList = null;
+  session.signOut();
+  player.stop();
+  playlists.replace([]);
+  songs.replace([]);
+  clearSearch();
+  showSetup();
+  say('');
 }
 
 function showApp() {

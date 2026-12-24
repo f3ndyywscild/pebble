@@ -63,6 +63,11 @@ export class Session {
     this.#keep(reply, '');
   }
 
+  signOut() {
+    this.#access = null;
+    this.#platform.save('refresh', null);
+  }
+
   /** `rejected` is a token Spotify just refused. Parallel calls share one refresh. */
   async token(rejected = null) {
     if (this.#access && this.#access !== rejected && Date.now() < this.#expiresAt - 60_000) return this.#access;
@@ -73,14 +78,18 @@ export class Session {
   async #refresh() {
     const old = this.#platform.load('refresh');
     if (!old || !this.clientId) throw new SignedOut();
+    // Signing out, or in as somebody else, must not be undone by a late answer.
+    const outdated = () => this.#platform.load('refresh') !== old;
+    let reply;
     try {
-      this.#keep(await this.#request({ grant_type: 'refresh_token', refresh_token: old, client_id: this.clientId }), old);
+      reply = await this.#request({ grant_type: 'refresh_token', refresh_token: old, client_id: this.clientId });
     } catch (error) {
       if (!error.refused) throw error;
-      this.#access = null;
-      this.#platform.save('refresh', null);
+      if (!outdated()) this.signOut();
       throw new SignedOut();
     }
+    if (outdated()) throw new SignedOut();
+    this.#keep(reply, old);
     return this.#access;
   }
 

@@ -201,10 +201,7 @@ pub fn start(data_dir: PathBuf, commands: Receiver<Command>, on_state: impl Fn(S
         for command in commands {
             let mut writer = command_writer.lock().unwrap();
             let Some(socket) = writer.as_mut() else { continue };
-            let failed = command
-                .messages()
-                .into_iter()
-                .any(|m| socket.send(Message::text(m.to_string())).is_err());
+            let failed = command.messages().into_iter().any(|m| socket.send(Message::text(m.to_string())).is_err());
             if failed {
                 // Closing the connection also wakes the reader, which reconnects.
                 let _ = socket.get_ref().shutdown(Shutdown::Both);
@@ -225,11 +222,8 @@ pub fn start(data_dir: PathBuf, commands: Receiver<Command>, on_state: impl Fn(S
             let mut state = State { connected: true, ..State::default() };
             // A second handle to the same connection lets commands be sent
             // while this thread sleeps in read(), so nothing has to poll.
-            *writer.lock().unwrap() = socket
-                .get_ref()
-                .try_clone()
-                .ok()
-                .map(|stream| WebSocket::from_raw_socket(stream, Role::Client, None));
+            *writer.lock().unwrap() =
+                socket.get_ref().try_clone().ok().map(|stream| WebSocket::from_raw_socket(stream, Role::Client, None));
             on_state(state.clone());
 
             while let Ok(message) = socket.read() {
@@ -260,6 +254,7 @@ fn connect(data_dir: &Path) -> Option<WebSocket<TcpStream>> {
     socket.get_ref().set_write_timeout(Some(WRITE_TIMEOUT)).ok()?;
     Some(socket)
 }
+
 /// Soloist publishes its address in `ws.addr` and `ws.port` while it runs.
 fn read_endpoint(dir: &Path) -> Option<SocketAddr> {
     let port: u16 = std::fs::read_to_string(dir.join("ws.port")).ok()?.trim().parse().ok()?;

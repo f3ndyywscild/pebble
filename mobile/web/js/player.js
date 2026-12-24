@@ -124,6 +124,17 @@ export class Player {
     this.refresh();
   }
 
+  /** Ends the music on this phone and forgets what played. */
+  stop() {
+    clearTimeout(this.#poll);
+    this.#pollNumber++;
+    this.#latestPlay++;
+    this.#sdk?.disconnect();
+    this.#sdk = this.#here = this.#ready = null;
+    this.trouble = '';
+    this.#set(emptyState());
+  }
+
   #wake() {
     this.#ready ??= this.#connect().catch((error) => {
       this.trouble = error instanceof Problem ? error.message : 'This phone could not start its player.';

@@ -194,6 +194,12 @@ impl App {
         });
 
         let app = self.clone();
+        window.on_sign_out(move || app.sign_out());
+
+        let app = self.clone();
+        window.on_stay_signed_in(move || app.window.unwrap().set_page(app.current_page()));
+
+        let app = self.clone();
         window.on_open_link(move |link| {
             let url = match link {
                 Link::Dashboard => "https://developer.spotify.com/dashboard".to_owned(),
@@ -238,6 +244,28 @@ impl App {
         });
     }
 
+    /// Deletes the sign-in, and Soloist with its key and its own sign-in.
+    fn sign_out(&self) {
+        // Nothing on its way may still arrive.
+        for latest in [&self.latest_sign_in, &self.latest_list, &self.latest_play] {
+            latest.fetch_add(1, SeqCst);
+        }
+        *self.last_list.lock().unwrap() = Source::default();
+        self.ui(|w| w.set_busy(true));
+        self.background(|app| {
+            // Both are tried, whatever becomes of the first.
+            let result = app.api.sign_out().and(app.engine.forget());
+            app.ui(move |w| {
+                w.set_busy(false);
+                w.set_loading(false);
+                replace_songs(&w, Vec::new());
+                replace_playlists(&w, Vec::new());
+                w.set_page(Page::SignIn);
+                w.set_message(result.err().unwrap_or_default().into());
+            });
+        });
+    }
+
     fn install(&self, key: String) {
         if key.is_empty() || key.len() > 4096 || !key.bytes().all(|b| b.is_ascii_graphic()) {
             return self.message("Paste your Soloist key first.".into());
@@ -268,7 +296,10 @@ impl App {
                 Notice::Problem(text) => app.message(text),
                 Notice::KeyRefused => app.ui(|w| {
                     w.set_page(Page::Key);
-                    w.set_message("Spotify refused this Soloist key. Click \"Get a key\", make a new one and paste it here.".into());
+                    w.set_message(
+                        "Spotify refused this Soloist key. Click \"Get a key\", make a new one and paste it here."
+                            .into(),
+                    );
                     reveal(w);
                 }),
             });
@@ -313,7 +344,8 @@ impl App {
 
         let app = self.clone();
         window.on_search(move |text, thorough| {
-            let ticket = app.begin_list(ListKind::Search, format!("Results for \"{text}\"").into(), SharedString::new());
+            let ticket =
+                app.begin_list(ListKind::Search, format!("Results for \"{text}\"").into(), SharedString::new());
             app.background(move |app| {
                 let result = app.api.search(&text, thorough, |tracks| app.add_songs(ticket, tracks));
                 app.end_list(ticket, result);
@@ -341,12 +373,15 @@ impl App {
             let songs = window.get_songs();
             let Some(song) = songs.row_data(index as usize) else { return };
             let context = window.get_list_uri();
-            app.play(if context.is_empty() {
-                let uris = songs.iter().skip(index as usize).take(MAX_LOOSE_SONGS).map(|s| s.uri.into());
-                Start::Tracks(uris.collect())
-            } else {
-                Start::Context { uri: context.into(), position: song.position as usize }
-            }, false);
+            app.play(
+                if context.is_empty() {
+                    let uris = songs.iter().skip(index as usize).take(MAX_LOOSE_SONGS).map(|s| s.uri.into());
+                    Start::Tracks(uris.collect())
+                } else {
+                    Start::Context { uri: context.into(), position: Some(song.position as usize) }
+                },
+                false,
+            );
         });
 
         let app = self.clone();
@@ -356,21 +391,28 @@ impl App {
             if shuffle {
                 mix(&mut songs);
             }
-            let Some(first) = songs.first() else { return };
             let context = window.get_list_uri();
             if context.is_empty() {
                 // Already mixed, so Spotify's own shuffle is not needed.
                 app.play(Start::Tracks(songs.iter().take(MAX_LOOSE_SONGS).map(|s| s.uri.to_string()).collect()), false);
             } else {
-                app.play(Start::Context { uri: context.into(), position: first.position as usize }, shuffle);
+                // Without a first song Spotify did not list them, but it still plays them.
+                let position = songs.first().map(|song| song.position as usize);
+                app.play(Start::Context { uri: context.into(), position }, shuffle);
             }
         });
     }
 
     fn load_playlists(&self) {
-        self.background(|app| match app.api.playlists() {
+        // Signing out, or in as somebody else, makes the answer useless.
+        let latest = self.latest_sign_in.clone();
+        let ticket = latest.load(SeqCst);
+        self.background(move |app| match app.api.playlists() {
             Ok(playlists) => app.ui(move |w| {
-                let entries: Vec<_> = playlists
+                if latest.load(SeqCst) != ticket {
+                    return;
+                }
+                let entries = playlists
                     .into_iter()
                     .map(|p| PlaylistEntry {
                         name: p.name.into(),
@@ -381,10 +423,7 @@ impl App {
                         ..Default::default()
                     })
                     .collect();
-                if let Some(model) = w.get_playlists().as_any().downcast_ref::<VecModel<PlaylistEntry>>() {
-                    model.set_vec(entries);
-                }
-                GALLERY.with_borrow_mut(|g| g.playlists = 0..0);
+                replace_playlists(&w, entries);
                 w.invoke_view_changed();
             }),
             Err(e) => app.report(e),
@@ -419,6 +458,7 @@ impl App {
             w.set_has_list_cover(false);
             w.set_list_title(title);
             w.set_list_uri(uri);
+            w.set_unlisted(false);
             w.set_loading(true);
             if w.get_page() == Page::Player {
                 w.set_message(SharedString::new());
@@ -462,18 +502,21 @@ impl App {
             return;
         }
         let latest = self.latest_list.clone();
+        let unlisted = matches!(result, Err(ApiError::NotListed));
         self.ui(move |w| {
             if latest.load(SeqCst) != ticket {
                 return;
             }
             w.set_loading(false);
+            w.set_unlisted(unlisted);
             // The request failed before any song came: drop the previous list.
             if GALLERY.with_borrow_mut(|g| std::mem::take(&mut g.outdated)) {
                 replace_songs(&w, Vec::new());
             }
         });
-        if let Err(e) = result {
-            self.report(e);
+        match result {
+            Ok(()) | Err(ApiError::NotListed) => {}
+            Err(e) => self.report(e),
         }
     }
 
@@ -591,6 +634,15 @@ impl App {
         tray.on_toggle_play(move || weak.unwrap().invoke_toggle_play());
         let weak = self.window.clone();
         tray.on_next(move || weak.unwrap().invoke_next());
+        let app = self.clone();
+        tray.on_sign_out(move || {
+            let window = app.window.unwrap();
+            if app.api.has_sign_in() {
+                window.set_message(SharedString::new());
+                window.set_page(Page::SignOut);
+            }
+            reveal(window);
+        });
         tray.on_quit(|| {
             let _ = slint::quit_event_loop();
         });
@@ -598,6 +650,9 @@ impl App {
         let weak = self.window.clone();
         window.window().on_close_requested(move || {
             let window = weak.unwrap();
+            if window.get_page() == Page::SignOut {
+                window.invoke_stay_signed_in();
+            }
             if window.get_page() == Page::Player {
                 window.set_shown(false);
                 window.invoke_view_changed();
@@ -757,6 +812,13 @@ fn replace_songs(window: &MainWindow, songs: Vec<Song>) {
     window.set_list_number(window.get_list_number().wrapping_add(1));
 }
 
+fn replace_playlists(window: &MainWindow, entries: Vec<PlaylistEntry>) {
+    if let Some(model) = window.get_playlists().as_any().downcast_ref::<VecModel<PlaylistEntry>>() {
+        model.set_vec(entries);
+    }
+    GALLERY.with_borrow_mut(|g| g.playlists = 0..0);
+}
+
 /// Gives the rows on screen their covers, takes them from all others and asks
 /// for the missing ones. A hidden window keeps none.
 fn show_covers(window: &MainWindow, loader: &Loader) {
@@ -877,11 +939,7 @@ fn show(window: &MainWindow, state: &State) {
 fn show_position(window: &MainWindow, state: &State) {
     let position = state.position_now(now_ms());
     window.set_elapsed(clock(position).into());
-    window.set_progress(if state.duration_ms > 0 {
-        position as f32 / state.duration_ms as f32
-    } else {
-        0.0
-    });
+    window.set_progress(if state.duration_ms > 0 { position as f32 / state.duration_ms as f32 } else { 0.0 });
 }
 
 fn clock(ms: u64) -> String {
@@ -914,6 +972,7 @@ fn load_current_cover(queue: Receiver<String>, app: &App) {
         });
     }
 }
+
 #[cfg(test)]
 mod tests {
     use super::{around, clock, mix, song_link};

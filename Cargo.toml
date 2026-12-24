@@ -1,8 +1,9 @@
 [package]
 name = "pebble"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2021"
-build = "build.rs"
+description = "A small Spotify player for Windows"
+license = "MIT"
 publish = false
 
 [dependencies]
@@ -18,7 +19,7 @@ base64 = "0.22"
 getrandom = "0.3"
 open = "5"
 win32job = "2"
-zip = { version = "2", default-features = false, features = ["deflate"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
 
 [build-dependencies]
 slint-build = "1.19"

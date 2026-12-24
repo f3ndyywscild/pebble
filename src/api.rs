@@ -42,7 +42,11 @@ pub struct Playlist {
 }
 
 pub enum Start {
-    Context { uri: String, position: usize },
+    /// Without a position the playlist starts wherever Spotify likes.
+    Context {
+        uri: String,
+        position: Option<usize>,
+    },
     Tracks(Vec<String>),
 }
 
@@ -50,6 +54,9 @@ pub enum Start {
 pub enum ApiError {
     SignedOut,
     NotFound,
+    Forbidden(String),
+    /// Spotify only lists the songs of the user's own playlists.
+    NotListed,
     Other(String),
 }
 
@@ -58,7 +65,8 @@ impl std::fmt::Display for ApiError {
         match self {
             ApiError::SignedOut => f.write_str("Please sign in to Spotify again."),
             ApiError::NotFound => f.write_str("Spotify could not find that."),
-            ApiError::Other(message) => f.write_str(message),
+            ApiError::NotListed => f.write_str("Spotify only lists the songs of your own playlists."),
+            ApiError::Forbidden(message) | ApiError::Other(message) => f.write_str(message),
         }
     }
 }
@@ -102,17 +110,30 @@ impl Api {
     }
 
     pub fn sign_in(&self, client_id: &str, cancelled: impl Fn() -> bool) -> Result<(), String> {
-        let tokens = auth::sign_in(&self.agent, client_id, cancelled).map_err(|e| match e {
+        let tokens = auth::sign_in(&self.agent, client_id, &cancelled).map_err(|e| match e {
             AuthError::Rejected(m) | AuthError::Other(m) => m,
         })?;
+        let mut current = self.tokens.lock().unwrap();
+        // Another attempt, or signing out, came first.
+        if cancelled() {
+            return Err("Sign-in was restarted".into());
+        }
         store_refresh(&tokens.refresh)?;
         if let Some(folder) = self.client_file.parent() {
             let _ = std::fs::create_dir_all(folder);
         }
         std::fs::write(&self.client_file, client_id).map_err(|e| format!("Could not save: {e}"))?;
         *self.client_id.lock().unwrap() = client_id.to_owned();
-        *self.tokens.lock().unwrap() = Some(tokens);
+        *current = Some(tokens);
         Ok(())
+    }
+
+    /// Forgets the sign-in. Holding the lock lets a refresh that is under way
+    /// finish first, so that it cannot bring the sign-in back.
+    pub fn sign_out(&self) -> Result<(), String> {
+        let mut tokens = self.tokens.lock().unwrap();
+        *tokens = None;
+        forget_refresh()
     }
 
     /// Holding the lock while refreshing keeps parallel calls from doing it twice.
@@ -136,7 +157,7 @@ impl Api {
             }
             Err(AuthError::Rejected(_)) => {
                 *tokens = None;
-                forget_refresh();
+                let _ = forget_refresh();
                 Err(ApiError::SignedOut)
             }
             Err(AuthError::Other(message)) => Err(ApiError::Other(message)),
@@ -161,12 +182,7 @@ impl Api {
                     .header("Authorization", &bearer)
                     .header("Content-Type", "application/json")
                     .send(body.to_string()),
-                None => self
-                    .agent
-                    .get(url)
-                    .query_pairs(query.iter().copied())
-                    .header("Authorization", &bearer)
-                    .call(),
+                None => self.agent.get(url).query_pairs(query.iter().copied()).header("Authorization", &bearer).call(),
             };
             let mut response = result.map_err(|e| ApiError::Other(format!("Could not reach Spotify: {e}")))?;
             let status = response.status().as_u16();
@@ -194,7 +210,8 @@ impl Api {
                     let text = response.body_mut().read_to_string().unwrap_or_default();
                     let reply: Value = serde_json::from_str(&text).unwrap_or_default();
                     let reason = reply["error"]["message"].as_str().unwrap_or("no reason given");
-                    return Err(ApiError::Other(format!("Spotify said no ({status}): {reason}")));
+                    let message = format!("Spotify said no ({status}): {reason}");
+                    return Err(if status == 403 { ApiError::Forbidden(message) } else { ApiError::Other(message) });
                 }
             }
         }
@@ -212,11 +229,7 @@ impl Api {
 
     /// Loads a playlist, or the liked songs for `None`, page by page.
     /// `on_page` returns false to stop early.
-    pub fn tracks(
-        &self,
-        playlist: Option<&str>,
-        mut on_page: impl FnMut(Vec<Track>) -> bool,
-    ) -> Result<(), ApiError> {
+    pub fn tracks(&self, playlist: Option<&str>, mut on_page: impl FnMut(Vec<Track>) -> bool) -> Result<(), ApiError> {
         let url = match playlist {
             Some(id) => format!("{API}playlists/{id}/items"),
             None => format!("{API}me/tracks"),
@@ -228,7 +241,10 @@ impl Api {
             let items = reply["items"].as_array().map(Vec::as_slice).unwrap_or_default();
             Ok((parse_items(items, start), reply["total"].as_u64().unwrap_or(0) as usize))
         };
-        let (first, total) = load(0)?;
+        let (first, total) = load(0).map_err(|e| match e {
+            ApiError::Forbidden(_) | ApiError::NotFound if playlist.is_some() => ApiError::NotListed,
+            other => other,
+        })?;
         if !on_page(first) {
             return Ok(());
         }
@@ -317,7 +333,10 @@ fn in_order<T: Send, E: Send>(
 
 fn play_body(start: &Start) -> Value {
     match start {
-        Start::Context { uri, position } => json!({"context_uri": uri, "offset": {"position": position}}),
+        Start::Context { uri, position: Some(position) } => {
+            json!({"context_uri": uri, "offset": {"position": position}})
+        }
+        Start::Context { uri, position: None } => json!({"context_uri": uri}),
         Start::Tracks(uris) => json!({"uris": uris}),
     }
 }
@@ -380,9 +399,12 @@ fn parse_track(track: &Value, position: usize) -> Option<Track> {
     })
 }
 
+/// Tests must not touch the sign-in of whoever runs them.
+const CREDENTIAL: &str = if cfg!(test) { "Pebble test" } else { "Pebble" };
+
 /// The refresh token works like a password, so Windows Credential Manager keeps it.
 fn credential() -> Option<keyring::Entry> {
-    keyring::Entry::new("Pebble", "spotify-refresh-token").ok()
+    keyring::Entry::new(CREDENTIAL, "spotify-refresh-token").ok()
 }
 
 fn stored_refresh() -> Option<String> {
@@ -396,9 +418,10 @@ fn store_refresh(token: &str) -> Result<(), String> {
         .map_err(|e| format!("Could not save the sign-in: {e}"))
 }
 
-fn forget_refresh() {
-    if let Some(entry) = credential() {
-        let _ = entry.delete_credential();
+fn forget_refresh() -> Result<(), String> {
+    match credential().ok_or("Windows Credential Manager is not available")?.delete_credential() {
+        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+        Err(e) => Err(format!("Could not delete the sign-in: {e}")),
     }
 }
 
@@ -429,7 +452,11 @@ mod tests {
     fn pages_arrive_in_order() {
         let slow_first = |page: usize| {
             std::thread::sleep(Duration::from_millis(if page % 4 == 1 { 20 } else { 1 }));
-            if page == 30 { Err("broken") } else { Ok(page) }
+            if page == 30 {
+                Err("broken")
+            } else {
+                Ok(page)
+            }
         };
         let mut seen = Vec::new();
         let result = in_order(1..20, slow_first, |page| {
@@ -440,12 +467,24 @@ mod tests {
         assert!(seen.iter().copied().eq(1..20));
 
         let mut count = 0;
-        assert_eq!(in_order(1..99, slow_first, |_| { count += 1; true }), Err("broken"));
+        assert_eq!(
+            in_order(1..99, slow_first, |_| {
+                count += 1;
+                true
+            }),
+            Err("broken")
+        );
         assert_eq!(count, 29);
         count = 0;
-        assert_eq!(in_order(1..99, slow_first, |_| { count += 1; count < 5 }), Ok(()));
+        assert_eq!(
+            in_order(1..99, slow_first, |_| {
+                count += 1;
+                count < 5
+            }),
+            Ok(())
+        );
         assert_eq!(count, 5);
-        assert_eq!(in_order(1..0, slow_first, |_| panic!("no pages")), Ok(()));
+        assert_eq!(in_order(1..1, slow_first, |_| panic!("no pages")), Ok(()));
     }
 
     #[test]
@@ -481,8 +520,21 @@ mod tests {
 
     #[test]
     fn builds_play_requests() {
-        let context = play_body(&Start::Context { uri: "spotify:playlist:x".into(), position: 7 });
+        let context = play_body(&Start::Context { uri: "spotify:playlist:x".into(), position: Some(7) });
         assert_eq!(context, json!({"context_uri": "spotify:playlist:x", "offset": {"position": 7}}));
+        let unlisted = play_body(&Start::Context { uri: "spotify:playlist:x".into(), position: None });
+        assert_eq!(unlisted, json!({"context_uri": "spotify:playlist:x"}));
         assert_eq!(play_body(&Start::Tracks(vec!["u".into()])), json!({"uris": ["u"]}));
+    }
+
+    #[test]
+    fn signing_out_leaves_nothing_behind() {
+        let api = Api::new(std::env::temp_dir().join("pebble-no-such-folder"));
+        store_refresh("made up").unwrap();
+        assert_eq!(stored_refresh().as_deref(), Some("made up"));
+        assert_eq!(api.sign_out(), Ok(()));
+        assert_eq!(stored_refresh(), None);
+        assert_eq!(api.sign_out(), Ok(()), "signing out twice is fine");
+        assert!(matches!(api.access_token(None), Err(ApiError::SignedOut)));
     }
 }

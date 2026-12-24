@@ -40,7 +40,7 @@ export struct PlaylistEntry {
     has-cover: bool,
 }
 
-export enum Page { sign-in, key, pair, player }
+export enum Page { sign-in, key, pair, player, sign-out }
 export enum ListKind { liked, playlist, search }
 export enum Link { dashboard, soloist-key, current-song }
 
@@ -75,6 +75,8 @@ component Setup inherits Rectangle {
     callback sign-in(string);
     callback install(string);
     callback change-key();
+    callback sign-out();
+    callback stay-signed-in();
     callback open-link(Link);
 
     VerticalLayout {
@@ -85,7 +87,7 @@ component Setup inherits Rectangle {
                 width: 460px;
                 spacing: 12px;
 
-                Body {
+                if root.page != Page.sign-out: Body {
                     text: root.page == Page.sign-in ? "Step 1 of 3" : root.page == Page.key ? "Step 2 of 3" : "Step 3 of 3";
                 }
 
@@ -142,6 +144,18 @@ component Setup inherits Rectangle {
                     HorizontalLayout {
                         alignment: start;
                         TextButton { text: "Use another key"; clicked => { root.change-key(); } }
+                    }
+                }
+
+                if root.page == Page.sign-out: VerticalLayout {
+                    spacing: 12px;
+                    Heading { text: "Sign out?"; }
+                    Body { text: "Pebble deletes your sign-in, your Soloist key and all downloaded songs from this computer. To come back you need a Soloist key again."; }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: start;
+                        TextButton { text: "Sign out"; primary: true; enabled: !root.busy; clicked => { root.sign-out(); } }
+                        TextButton { text: "Cancel"; enabled: !root.busy; clicked => { root.stay-signed-in(); } }
                     }
                 }
 
@@ -296,6 +310,7 @@ export component Tray inherits SystemTrayIcon {
     callback open();
     callback toggle-play();
     callback next();
+    callback sign-out();
     callback quit();
 
     icon: @image-url("../assets/pebble.png");
@@ -308,6 +323,7 @@ export component Tray inherits SystemTrayIcon {
         MenuItem { title: root.playing ? "Pause" : "Play"; enabled: root.ready; activated => { root.toggle-play(); } }
         MenuItem { title: "Next song"; enabled: root.ready; activated => { root.next(); } }
         MenuSeparator { }
+        MenuItem { title: "Sign out..."; activated => { root.sign-out(); } }
         MenuItem { title: "Quit"; activated => { root.quit(); } }
     }
 }
@@ -362,6 +378,8 @@ export component MainWindow inherits Window {
     // Changes with every new list, so the view can go back to the top.
     in property <int> list-number;
     in property <bool> loading;
+    // Spotify plays the open playlist but does not say what is in it.
+    in property <bool> unlisted;
 
     // Rows on screen; only these get covers.
     out property <int> first-song;
@@ -388,6 +406,8 @@ export component MainWindow inherits Window {
     callback sign-in(string);
     callback install(string);
     callback change-key();
+    callback sign-out();
+    callback stay-signed-in();
     callback open-link(Link);
     callback open-liked();
     callback open-playlist(int);
@@ -440,6 +460,8 @@ export component MainWindow inherits Window {
         sign-in(id) => { root.sign-in(id); }
         install(key) => { root.install(key); }
         change-key => { root.change-key(); }
+        sign-out => { root.sign-out(); }
+        stay-signed-in => { root.stay-signed-in(); }
         open-link(link) => { root.open-link(link); }
     }
 
@@ -476,32 +498,32 @@ export component MainWindow inherits Window {
                     padding: 8px;
                     spacing: 6px;
                     HorizontalLayout {
-                    spacing: 4px;
-                    search-box := Field {
-                        horizontal-stretch: 1;
-                        placeholder: "Search songs";
-                        icon: "\u{e721}";
-                        edited(text) => {
-                            if (text == "") {
+                        spacing: 4px;
+                        search-box := Field {
+                            horizontal-stretch: 1;
+                            placeholder: "Search songs";
+                            icon: "\u{e721}";
+                            edited(text) => {
+                                if (text == "") {
+                                    search-delay.stop();
+                                    root.leave-search();
+                                } else if (text.character-count >= 2) {
+                                    // restart() alone does nothing while the timer is stopped.
+                                    search-delay.start();
+                                    search-delay.restart();
+                                }
+                            }
+                            accepted(text) => {
                                 search-delay.stop();
-                                root.leave-search();
-                            } else if (text.character-count >= 2) {
-                                // restart() alone does nothing while the timer is stopped.
-                                search-delay.start();
-                                search-delay.restart();
+                                if (text != "") { root.search(text, true); keys.focus(); }
                             }
                         }
-                        accepted(text) => {
-                            search-delay.stop();
-                            if (text != "") { root.search(text, true); keys.focus(); }
+                        IconButton {
+                            size: 36px;
+                            icon: Theme.light ? "\u{e708}" : "\u{e706}";
+                            label: Theme.light ? "Dark theme" : "Light theme";
+                            clicked => { root.toggle-theme(); }
                         }
-                    }
-                    IconButton {
-                        size: 36px;
-                        icon: Theme.light ? "\u{e708}" : "\u{e706}";
-                        label: Theme.light ? "Dark theme" : "Light theme";
-                        clicked => { root.toggle-theme(); }
-                    }
                     }
                     Row {
                         height: 48px;
@@ -562,7 +584,7 @@ export component MainWindow inherits Window {
                                 overflow: elide;
                             }
                             Text {
-                                text: root.message != "" ? root.message : root.loading ? "Loading..." : root.songs.length == 1 ? "1 song" : root.songs.length + " songs";
+                                text: root.message != "" ? root.message : root.loading ? "Loading..." : root.unlisted ? "" : root.songs.length == 1 ? "1 song" : root.songs.length + " songs";
                                 font-size: 13px;
                                 color: root.message != "" ? Theme.warning : Theme.muted;
                                 overflow: elide;
@@ -571,8 +593,8 @@ export component MainWindow inherits Window {
                                 padding-top: 10px;
                                 spacing: 8px;
                                 alignment: start;
-                                TextButton { text: "Play"; icon: "\u{f5b0}"; primary: true; enabled: root.ready && root.songs.length > 0; clicked => { root.play-all(false); } }
-                                TextButton { text: "Shuffle"; icon: "\u{e8b1}"; enabled: root.ready && root.songs.length > 0; clicked => { root.play-all(true); } }
+                                TextButton { text: "Play"; icon: "\u{f5b0}"; primary: true; enabled: root.ready && (root.songs.length > 0 || root.unlisted); clicked => { root.play-all(false); } }
+                                TextButton { text: "Shuffle"; icon: "\u{e8b1}"; enabled: root.ready && (root.songs.length > 0 || root.unlisted); clicked => { root.play-all(true); } }
                             }
                         }
                     }
@@ -580,7 +602,7 @@ export component MainWindow inherits Window {
                         vertical-stretch: 1;
                         horizontal-alignment: center;
                         vertical-alignment: center;
-                        text: root.list-kind == ListKind.search ? "Nothing found. Try other words." : "No songs here yet.";
+                        text: root.unlisted ? "Spotify only lists the songs of your own playlists.\nYou can still play this one." : root.list-kind == ListKind.search ? "Nothing found. Try other words." : "No songs here yet.";
                     }
                     songs-view := ListView {
                         vertical-stretch: 1;
@@ -658,5 +680,6 @@ export component MainWindow inherits Window {
             second: root.second-backdrop.playlists-end;
             amount: root.blend;
             opacity: clamp((playlists-view.content-height + playlists-view.content-y - playlists-view.visible-height) / self.height, 0, 1);
-        }    }
+        }
+    }
 }
