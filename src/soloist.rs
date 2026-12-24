@@ -69,6 +69,11 @@ impl State {
         }
     }
 
+    /// Soloist itself plays, not another device.
+    pub fn audible(&self) -> bool {
+        self.active && self.playing
+    }
+
     pub fn position_now(&self, now_ms: u64) -> u64 {
         let elapsed = now_ms.saturating_sub(self.position_at_ms) as f64 * self.speed.max(0.0);
         let position = self.position_ms.saturating_add(elapsed as u64);

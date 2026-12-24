@@ -1,5 +1,6 @@
 //! Cover pictures: loaded in the background and kept in a small cache.
 
+use crate::files;
 use slint::{Image, Rgb8Pixel, SharedPixelBuffer};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Condvar, Mutex};
@@ -23,8 +24,12 @@ pub fn agent() -> ureq::Agent {
 }
 
 pub fn fetch(agent: &ureq::Agent, cover: &Cover) -> Option<Pixels> {
-    let bytes = agent.get(&cover.url).call().ok()?.body_mut().read_to_vec().ok()?;
-    let picture = image::load_from_memory(&bytes).ok()?.thumbnail(cover.size, cover.size).to_rgb8();
+    let bytes = match files::path_of(&cover.url) {
+        Some(path) => files::cover(path)?,
+        None => agent.get(&cover.url).call().ok()?.body_mut().read_to_vec().ok()?,
+    };
+    let picture =
+        files::careful(|| Some(image::load_from_memory(&bytes).ok()?.thumbnail(cover.size, cover.size).to_rgb8()))?;
     Some(SharedPixelBuffer::clone_from_slice(picture.as_raw(), picture.width(), picture.height()))
 }
 

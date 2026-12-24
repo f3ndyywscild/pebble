@@ -6,6 +6,7 @@ ignore-dev-dependencies = true
 private = { ignore = true }
 accepted = [
     "MIT",
+    "MPL-2.0",
     "Apache-2.0",
     "LicenseRef-Slint-Royalty-free-2.0",
     "0BSD",

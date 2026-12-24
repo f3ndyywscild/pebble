@@ -1,0 +1,436 @@
+//! Plays the user's own files. It has its own queue and knows nothing about
+//! Spotify; main.rs makes sure that only one of the two is ever heard.
+
+use crate::api::Track;
+use crate::files::{self, careful};
+use crate::soloist::{now_ms, Command, Repeat, State};
+use rodio::source::SeekError;
+use rodio::{ChannelCount, Decoder, DeviceSinkBuilder, MixerDeviceSink, Player, Sample, SampleRate, Source};
+use std::fs::File;
+use std::io::BufReader;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::Arc;
+use std::time::Duration;
+
+/// How often the end of a song is looked for.
+const TICK: Duration = Duration::from_millis(100);
+/// Later than this, Previous goes back to the start of the song.
+const RESTART: Duration = Duration::from_secs(3);
+
+pub enum Order {
+    /// Without a first song a shuffled queue starts anywhere.
+    Start {
+        tracks: Vec<Track>,
+        first: Option<usize>,
+        shuffle: bool,
+        volume: u8,
+    },
+    Do(Command),
+    /// Forgets the queue.
+    Stop,
+}
+
+#[derive(Default)]
+struct Queue {
+    tracks: Vec<Track>,
+    /// Indices of `tracks` in the order they are played.
+    order: Vec<usize>,
+    at: usize,
+    shuffle: bool,
+    repeat: Repeat,
+}
+
+impl Queue {
+    fn start(&mut self, tracks: Vec<Track>, first: Option<usize>, shuffle: bool) {
+        self.order = (0..tracks.len()).collect();
+        self.at = first.unwrap_or(0).min(tracks.len().saturating_sub(1));
+        self.tracks = tracks;
+        self.shuffle = shuffle;
+        if shuffle && first.is_none() {
+            crate::mix(&mut self.order);
+        } else if shuffle {
+            self.set_shuffle(true);
+        }
+    }
+
+    fn current(&self) -> Option<&Track> {
+        self.tracks.get(*self.order.get(self.at)?)
+    }
+
+    /// The current song stays the current one.
+    fn set_shuffle(&mut self, on: bool) {
+        self.shuffle = on;
+        let Some(&current) = self.order.get(self.at) else { return };
+        self.order = (0..self.tracks.len()).collect();
+        self.at = current;
+        if on {
+            self.order.swap(0, current);
+            self.at = 0;
+            crate::mix(&mut self.order[1..]);
+        }
+    }
+
+    /// Returns false at the end, and goes back to the start.
+    fn next(&mut self) -> bool {
+        self.at += 1;
+        if self.at < self.order.len() {
+            return true;
+        }
+        self.at = 0;
+        self.repeat != Repeat::Off
+    }
+
+    fn previous(&mut self) {
+        self.at = match self.at {
+            0 if self.repeat != Repeat::Off => self.order.len().saturating_sub(1),
+            at => at.saturating_sub(1),
+        };
+    }
+}
+
+enum Trouble {
+    File,
+    Sound,
+}
+
+/// An open sound device. Kept only while music plays: an open one costs power.
+struct Output {
+    player: Player,
+    /// Where in the song `player` started.
+    from: Duration,
+    device: MixerDeviceSink,
+    /// The device is gone, for example because headphones were unplugged.
+    lost: Arc<AtomicBool>,
+}
+
+struct Jukebox<S, P> {
+    queue: Queue,
+    output: Option<Output>,
+    /// Where to go on after a pause.
+    paused_at: Duration,
+    /// Length of the current song when its tags do not tell.
+    measured: u64,
+    volume: u8,
+    on_state: S,
+    on_problem: P,
+}
+
+/// Runs until the sender is gone.
+pub fn run(orders: Receiver<Order>, on_state: impl Fn(State), on_problem: impl Fn(String)) {
+    let mut jukebox = Jukebox {
+        queue: Queue::default(),
+        output: None,
+        paused_at: Duration::ZERO,
+        measured: 0,
+        volume: 50,
+        on_state,
+        on_problem,
+    };
+    loop {
+        // A quiet jukebox sleeps until it is needed.
+        let order = match jukebox.output {
+            Some(_) => orders.recv_timeout(TICK),
+            None => orders.recv().map_err(|_| RecvTimeoutError::Disconnected),
+        };
+        match order {
+            Ok(order) => jukebox.obey(order),
+            Err(RecvTimeoutError::Timeout) => jukebox.look(),
+            Err(RecvTimeoutError::Disconnected) => return,
+        }
+    }
+}
+
+impl<S: Fn(State), P: Fn(String)> Jukebox<S, P> {
+    fn obey(&mut self, order: Order) {
+        match order {
+            Order::Start { tracks, first, shuffle, volume } => {
+                self.volume = volume;
+                self.queue.start(tracks, first, shuffle);
+                self.play(Duration::ZERO);
+            }
+            Order::Stop => {
+                self.output = None;
+                self.queue = Queue::default();
+                self.paused_at = Duration::ZERO;
+            }
+            Order::Do(command) => self.command(command),
+        }
+        self.report();
+    }
+
+    fn command(&mut self, command: Command) {
+        match command {
+            Command::Activate => {}
+            Command::Play if self.output.is_some() => {}
+            Command::Play => self.play(self.paused_at),
+            Command::Pause => self.pause(),
+            Command::Next => {
+                let more = self.queue.next();
+                self.go(more);
+            }
+            Command::Previous => {
+                if self.position() < RESTART {
+                    self.queue.previous();
+                }
+                self.go(true);
+            }
+            Command::Seek(ms) => {
+                let to = Duration::from_millis(ms);
+                match self.output {
+                    Some(_) => self.play(to),
+                    None => self.paused_at = to,
+                }
+            }
+            Command::Volume(volume) => {
+                self.volume = volume;
+                if let Some(output) = &self.output {
+                    output.player.set_volume(loudness(volume));
+                }
+            }
+            Command::Shuffle(on) => self.queue.set_shuffle(on),
+            Command::Repeat(repeat) => self.queue.repeat = repeat,
+        }
+    }
+
+    /// To the start of the current song, playing if music plays and `on`.
+    fn go(&mut self, on: bool) {
+        if on && self.output.is_some() {
+            self.play(Duration::ZERO);
+        } else {
+            self.output = None;
+            self.paused_at = Duration::ZERO;
+            self.measured = 0;
+        }
+    }
+
+    fn pause(&mut self) {
+        self.paused_at = self.position();
+        self.output = None;
+    }
+
+    fn position(&self) -> Duration {
+        self.output.as_ref().map_or(self.paused_at, |o| o.from + o.player.get_pos())
+    }
+
+    /// Looks whether the song ended or the sound device vanished.
+    fn look(&mut self) {
+        let Some(output) = &self.output else { return };
+        if output.lost.load(SeqCst) {
+            // Not on through the speakers for everybody to hear.
+            self.pause();
+        } else if output.player.empty() {
+            let more = self.queue.repeat == Repeat::Track || self.queue.next();
+            self.go(more);
+        } else {
+            return;
+        }
+        self.report();
+    }
+
+    /// Plays the current song. Files that cannot be played are skipped.
+    fn play(&mut self, from: Duration) {
+        let mut from = from;
+        for _ in 0..self.queue.tracks.len() {
+            match self.open(from) {
+                Ok(()) => return,
+                Err(Trouble::Sound) => {
+                    self.output = None;
+                    self.paused_at = from;
+                    return (self.on_problem)("Windows has no sound output to play on.".into());
+                }
+                Err(Trouble::File) => {
+                    let title = self.queue.current().map_or("", |t| &t.title);
+                    (self.on_problem)(format!("Skipped \"{title}\": it cannot be played."));
+                    from = Duration::ZERO;
+                    if !self.queue.next() {
+                        break;
+                    }
+                }
+            }
+        }
+        self.output = None;
+        self.paused_at = Duration::ZERO;
+    }
+
+    fn open(&mut self, from: Duration) -> Result<(), Trouble> {
+        let path = self.queue.current().and_then(|t| files::path_of(&t.uri)).ok_or(Trouble::File)?;
+        let mut song = Song::open(path).ok_or(Trouble::File)?;
+        self.measured = song.total_duration().map_or(0, |d| d.as_millis() as u64);
+        // A file that cannot be searched starts over.
+        let from = if from.is_zero() || song.try_seek(from).is_ok() { from } else { Duration::ZERO };
+
+        let (device, lost) = match self.output.take() {
+            Some(output) if !output.lost.load(SeqCst) => (output.device, output.lost),
+            _ => open_device().ok_or(Trouble::Sound)?,
+        };
+        let player = Player::connect_new(device.mixer());
+        player.set_volume(loudness(self.volume));
+        player.append(song);
+        self.output = Some(Output { player, from, device, lost });
+        Ok(())
+    }
+
+    fn report(&self) {
+        let mut state =
+            State { connected: true, logged_in: true, active: true, volume: self.volume, ..State::default() };
+        state.shuffle = self.queue.shuffle;
+        state.repeat = self.queue.repeat;
+        if let Some(track) = self.queue.current() {
+            state.uri = track.uri.clone();
+            state.title = track.title.clone();
+            state.artist = track.artist.clone();
+            state.cover_url = track.cover_url.clone();
+            state.duration_ms = if track.duration_ms > 0 { track.duration_ms } else { self.measured };
+            state.playing = self.output.is_some();
+            state.speed = if state.playing { 1.0 } else { 0.0 };
+            state.position_ms = self.position().as_millis() as u64;
+            state.position_at_ms = now_ms();
+        }
+        (self.on_state)(state);
+    }
+}
+
+/// A decoded file that simply ends where it is too damaged to go on.
+struct Song<D = Decoder<BufReader<File>>>(D);
+
+impl Song {
+    fn open(path: &Path) -> Option<Self> {
+        careful(|| Decoder::try_from(File::open(path).ok()?).ok()).map(Song)
+    }
+}
+
+impl<D: Source> Iterator for Song<D> {
+    type Item = Sample;
+
+    fn next(&mut self) -> Option<Sample> {
+        careful(|| self.0.next())
+    }
+}
+
+impl<D: Source> Source for Song<D> {
+    fn current_span_len(&self) -> Option<usize> {
+        self.0.current_span_len()
+    }
+
+    fn channels(&self) -> ChannelCount {
+        self.0.channels()
+    }
+
+    fn sample_rate(&self) -> SampleRate {
+        self.0.sample_rate()
+    }
+
+    fn total_duration(&self) -> Option<Duration> {
+        self.0.total_duration()
+    }
+
+    fn try_seek(&mut self, to: Duration) -> Result<(), SeekError> {
+        let failed = SeekError::NotSupported { underlying_source: "damaged file" };
+        careful(|| Some(self.0.try_seek(to))).unwrap_or(Err(failed))
+    }
+}
+
+fn open_device() -> Option<(MixerDeviceSink, Arc<AtomicBool>)> {
+    let lost = Arc::new(AtomicBool::new(false));
+    let flag = lost.clone();
+    let builder = DeviceSinkBuilder::from_default_device().ok()?;
+    let mut device = builder.with_error_callback(move |_| flag.store(true, SeqCst)).open_stream().ok()?;
+    device.log_on_drop(false);
+    Some((device, lost))
+}
+
+/// Ears do not hear loudness evenly: half way should sound like half.
+fn loudness(volume: u8) -> f32 {
+    (f32::from(volume) / 100.0).powi(2)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tracks(count: usize) -> Vec<Track> {
+        let track = |i: usize| Track {
+            title: i.to_string(),
+            artist: String::new(),
+            uri: format!("file:{i}"),
+            duration_ms: 0,
+            position: i,
+            cover_url: String::new(),
+        };
+        (0..count).map(track).collect()
+    }
+
+    fn at(queue: &Queue) -> usize {
+        queue.current().unwrap().position
+    }
+
+    #[test]
+    fn plays_to_the_end_once_or_again() {
+        let mut queue = Queue::default();
+        assert!(queue.current().is_none() && !queue.next());
+        queue.previous();
+        queue.set_shuffle(true);
+        queue.start(tracks(3), Some(1), false);
+        assert_eq!(at(&queue), 1);
+        assert!(queue.next());
+        assert!(!queue.next(), "the end");
+        assert_eq!(at(&queue), 0);
+        queue.previous();
+        assert_eq!(at(&queue), 0);
+        queue.repeat = Repeat::Context;
+        queue.previous();
+        assert_eq!(at(&queue), 2);
+        assert!(queue.next());
+        assert_eq!(at(&queue), 0);
+    }
+
+    #[test]
+    fn shuffling_plays_every_song_once_and_keeps_the_current_one() {
+        let mut queue = Queue::default();
+        queue.start(tracks(100), Some(40), true);
+        assert_eq!(at(&queue), 40);
+        let mut heard = vec![at(&queue)];
+        while queue.next() {
+            heard.push(at(&queue));
+        }
+        assert!(!heard[1..].is_sorted());
+        heard.sort();
+        assert!(heard.into_iter().eq(0..100));
+        queue.next();
+        let current = at(&queue);
+        queue.set_shuffle(false);
+        assert_eq!(at(&queue), current);
+        assert!(current == 99 || (queue.next() && at(&queue) == current + 1));
+        queue.start(tracks(100), None, true);
+        assert!(!queue.order.is_sorted());
+    }
+
+    #[test]
+    fn a_decoder_that_panics_ends_the_song() {
+        let mut left = 3;
+        let broken = rodio::source::from_factory(move || {
+            left -= 1;
+            assert!(left > 0, "expected in this test");
+            Some(rodio::source::Zero::new_samples(1u16.try_into().unwrap(), 8000u32.try_into().unwrap(), 5))
+        });
+        assert_eq!(Song(broken).count(), 10);
+    }
+
+    #[test]
+    fn unplayable_files_end_quietly() {
+        let (send, orders) = std::sync::mpsc::channel();
+        send.send(Order::Start { tracks: tracks(3), first: Some(0), shuffle: false, volume: 0 }).unwrap();
+        send.send(Order::Do(Command::Next)).unwrap();
+        send.send(Order::Stop).unwrap();
+        send.send(Order::Do(Command::Play)).unwrap();
+        drop(send);
+        let (states, problems) = (std::cell::RefCell::new(Vec::<State>::new()), std::cell::Cell::new(0));
+        run(orders, |s| states.borrow_mut().push(s), |_| problems.set(problems.get() + 1));
+        let states = states.into_inner();
+        assert_eq!(states.iter().map(|s| s.title.as_str()).collect::<Vec<_>>(), ["0", "1", "", ""]);
+        assert!(states.iter().all(|s| !s.playing));
+        assert_eq!(problems.get(), 3);
+    }
+}

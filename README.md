@@ -10,6 +10,7 @@ servers of ours, no tracking: Pebble only talks to Spotify.
 (The songs, playlists and covers in the pictures are made up.)
 
 - Liked songs, playlists and search
+- On Windows also your own music files, in a section of their own (see below)
 - A window drawn without a browser engine, with a light and a dark theme
 - Stays in the Windows tray, or in the background of your phone, while music plays
 
@@ -36,6 +37,17 @@ non-commercial.
 3. On Windows, paste a key from the
    [Soloist page](https://developer.spotify.com/dashboard/soloist) and follow the
    last step on the screen.
+
+## Your own files (Windows)
+
+Choose **Files** in the sidebar and pick a folder. Pebble plays the MP3, FLAC,
+M4A, OGG Vorbis and WAV files in it and in the folders inside it. They work even
+while Spotify's player is still starting.
+
+Files are kept apart from Spotify on purpose, because
+[Spotify's rules](https://developer.spotify.com/policy) forbid mixing its music
+with other audio: they have their own list and queue,
+the search does not cover them, and one stops before the other starts.
 
 ## Building it
 
@@ -82,7 +94,12 @@ What it keeps, only on your device:
 |---|---|---|
 | Your sign-in (a refresh token) | Windows Credential Manager, entry "Pebble" | encrypted with a key from the Android Keystore |
 | Client ID and theme | `.pebble` in your user folder | the app's private storage |
+| Where your music files are | `.pebble` in your user folder | – |
 | Soloist, its key, its own sign-in and downloaded songs | `.pebble\soloist` in your user folder | – |
+
+Your music files are only read, never changed or sent anywhere. Files that are
+only in the cloud, for example in OneDrive, are listed by name and downloaded by
+Windows when you play them.
 
 Your password never passes through Pebble: you sign in on Spotify's page in your
 browser. Pebble asks Spotify for permission to read your playlists and liked

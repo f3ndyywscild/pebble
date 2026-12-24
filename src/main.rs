@@ -4,13 +4,16 @@ mod api;
 mod auth;
 mod covers;
 mod engine;
+mod files;
 mod glass;
 mod instance;
+mod jukebox;
 mod soloist;
 
 use api::{Api, ApiError, Start, Track};
 use covers::{Cache, Cover, Loader};
 use engine::{Engine, Notice, DEVICE_NAME};
+use jukebox::Order;
 use slint::winit_030::{winit, WinitWindowAccessor};
 use slint::{CloseRequestResponse, ComponentHandle, Image, Model, ModelRc, SharedString, VecModel, Weak};
 use soloist::{now_ms, Command, Repeat, State};
@@ -18,7 +21,7 @@ use std::cell::{Cell, RefCell};
 use std::ops::Range;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -37,6 +40,8 @@ const BLEND_TIME: Duration = Duration::from_millis(600);
 /// How many songs are handed over when there is no playlist to play from.
 const MAX_LOOSE_SONGS: usize = 100;
 const ACTIVATE_LIMIT: Duration = Duration::from_secs(4);
+/// How long one player gets to fall silent before the other one starts.
+const SILENCE_LIMIT: Duration = Duration::from_secs(4);
 
 fn main() -> Result<(), slint::PlatformError> {
     // Not in AppData: programs started by packaged apps see a private copy of it.
@@ -63,6 +68,8 @@ fn main() -> Result<(), slint::PlatformError> {
     });
 
     let (commands, queue) = channel();
+    let (orders, order_queue) = channel();
+    let (current_covers, cover_queue) = channel();
     let app = App {
         window: window.as_weak(),
         tray: tray.as_weak(),
@@ -84,7 +91,17 @@ fn main() -> Result<(), slint::PlatformError> {
         latest_sign_in: Arc::default(),
         latest_list: Arc::default(),
         latest_play: Arc::default(),
+        folder_file: Arc::new(root.join("files_folder.txt")),
+        files: Arc::default(),
+        choosing: Arc::default(),
+        orders,
+        file_state: Arc::default(),
+        files_on: Arc::default(),
+        current_covers,
+        shown_cover: Arc::default(),
     };
+    app.background(move |app| load_current_cover(cover_queue, &app));
+    app.start_jukebox(order_queue);
     app.connect_setup(&window);
     app.connect_library(&window);
     app.connect_player(&window);
@@ -114,9 +131,11 @@ fn main() -> Result<(), slint::PlatformError> {
     slint::run_event_loop()
 }
 
-/// What a list shows: a playlist, or the liked songs when there is no `id`.
+/// What a list shows: the user's files, a playlist, or the liked songs when
+/// there is no `id`.
 #[derive(Clone, Default)]
 struct Source {
+    files: bool,
     id: Option<String>,
     title: SharedString,
     uri: SharedString,
@@ -139,6 +158,18 @@ struct App {
     latest_sign_in: Arc<AtomicU64>,
     latest_list: Arc<AtomicU64>,
     latest_play: Arc<AtomicU64>,
+    /// Remembers where the user's files are.
+    folder_file: Arc<PathBuf>,
+    files: Arc<Mutex<Vec<files::Entry>>>,
+    /// The dialog for the folder is open.
+    choosing: Arc<AtomicBool>,
+    orders: Sender<Order>,
+    file_state: Arc<Mutex<State>>,
+    /// The controls belong to the files instead of Spotify. Held while either is
+    /// told something, so that both never play at once.
+    files_on: Arc<Mutex<bool>>,
+    current_covers: Sender<String>,
+    shown_cover: Arc<Mutex<String>>,
 }
 
 impl App {
@@ -204,7 +235,7 @@ impl App {
             let url = match link {
                 Link::Dashboard => "https://developer.spotify.com/dashboard".to_owned(),
                 Link::SoloistKey => "https://developer.spotify.com/dashboard/soloist".to_owned(),
-                Link::CurrentSong => match song_link(&app.state.lock().unwrap().uri) {
+                Link::CurrentSong => match song_link(&app.current().uri) {
                     Some(url) => url,
                     None => return,
                 },
@@ -251,6 +282,11 @@ impl App {
             latest.fetch_add(1, SeqCst);
         }
         *self.last_list.lock().unwrap() = Source::default();
+        {
+            let mut files_on = self.files_on.lock().unwrap();
+            *files_on = false;
+            let _ = self.orders.send(Order::Stop);
+        }
         self.ui(|w| w.set_busy(true));
         self.background(|app| {
             // Both are tried, whatever becomes of the first.
@@ -306,27 +342,100 @@ impl App {
             app.message(problem);
         });
 
-        let (covers, cover_queue) = channel();
-        self.background(move |app| load_current_cover(cover_queue, &app));
-
         let app = self.clone();
         soloist::start(self.engine.data_dir(), queue, move |new| {
             let old = std::mem::replace(&mut *app.state.lock().unwrap(), new.clone());
-            if old.cover_url != new.cover_url {
-                let _ = covers.send(new.cover_url.clone());
+            // Started from another device, or later than expected.
+            if new.audible() && !old.audible() {
+                app.leave_files();
             }
             if new.logged_in && !app.engine.is_paired() {
                 app.engine.mark_paired();
                 let page = app.current_page();
                 app.ui(move |w| w.set_page(page));
             }
-            let tray = app.tray.clone();
-            app.ui(move |w| {
-                show(&w, &new);
-                if let Some(tray) = tray.upgrade() {
-                    show_in_tray(&tray, &new);
+            app.refresh();
+        });
+    }
+
+    fn start_jukebox(&self, queue: Receiver<Order>) {
+        self.background(move |app| {
+            let on_state = |new| {
+                *app.file_state.lock().unwrap() = new;
+                app.refresh();
+            };
+            jukebox::run(queue, on_state, |problem| app.message(problem));
+        });
+    }
+
+    /// The state of whichever player the controls belong to.
+    fn current(&self) -> State {
+        let files_on = self.files_on.lock().unwrap();
+        let state = if *files_on { &self.file_state } else { &self.state };
+        let state = state.lock().unwrap().clone();
+        state
+    }
+
+    /// Shows the current state in the window and the tray.
+    fn refresh(&self) {
+        let app = self.clone();
+        self.ui(move |w| {
+            let state = app.current();
+            show(&w, &state);
+            if let Some(tray) = app.tray.upgrade() {
+                show_in_tray(&tray, &state);
+            }
+            let mut shown = app.shown_cover.lock().unwrap();
+            if *shown != state.cover_url {
+                shown.clone_from(&state.cover_url);
+                let _ = app.current_covers.send(state.cover_url);
+            }
+        });
+    }
+
+    /// Tells the player the controls belong to.
+    fn command(&self, command: Command) {
+        let files_on = self.files_on.lock().unwrap();
+        if *files_on {
+            let _ = self.orders.send(Order::Do(command));
+        } else {
+            let _ = self.commands.send(command);
+        }
+    }
+
+    /// Gives the controls back to Spotify and silences the files.
+    fn leave_files(&self) {
+        let mut files_on = self.files_on.lock().unwrap();
+        if std::mem::take(&mut *files_on) {
+            let _ = self.orders.send(Order::Do(Command::Pause));
+        }
+        drop(files_on);
+        self.refresh();
+    }
+
+    /// Plays the user's files once Spotify is silent.
+    fn play_files(&self, first: Option<&str>, shuffle: bool) {
+        let tracks: Vec<Track> = self.files.lock().unwrap().iter().map(|e| e.track.clone()).collect();
+        let first = first.and_then(|uri| tracks.iter().position(|t| t.uri == uri));
+        if tracks.is_empty() {
+            return;
+        }
+        let volume = (self.window.unwrap().get_volume() * 100.0).round() as u8;
+        let ticket = self.latest_play.fetch_add(1, SeqCst) + 1;
+        self.background(move |app| {
+            if app.state.lock().unwrap().audible() {
+                let _ = app.commands.send(Command::Pause);
+                if !wait_until(SILENCE_LIMIT, || !app.state.lock().unwrap().audible()) {
+                    return app.message("Spotify does not stop. Pause it first.".into());
                 }
-            });
+            }
+            let mut files_on = app.files_on.lock().unwrap();
+            if app.latest_play.load(SeqCst) != ticket || app.state.lock().unwrap().audible() {
+                return;
+            }
+            app.message(String::new());
+            *files_on = true;
+            let _ = app.orders.send(Order::Start { tracks, first, shuffle, volume });
         });
     }
 
@@ -335,10 +444,16 @@ impl App {
         window.on_open_liked(move || app.open_list(Source::default()));
 
         let app = self.clone();
+        window.on_open_files(move || app.open_list(Source { files: true, ..Source::default() }));
+
+        let app = self.clone();
+        window.on_choose_folder(move || app.choose_folder());
+
+        let app = self.clone();
         window.on_open_playlist(move |index| {
             let Some(window) = app.window.upgrade() else { return };
             if let Some(entry) = window.get_playlists().row_data(index as usize) {
-                app.open_list(Source { id: Some(entry.id.into()), title: entry.name, uri: entry.uri });
+                app.open_list(Source { files: false, id: Some(entry.id.into()), title: entry.name, uri: entry.uri });
             }
         });
 
@@ -372,6 +487,9 @@ impl App {
             let Some(window) = app.window.upgrade() else { return };
             let songs = window.get_songs();
             let Some(song) = songs.row_data(index as usize) else { return };
+            if window.get_list_kind() == ListKind::Files {
+                return app.play_files(Some(&song.uri), false);
+            }
             let context = window.get_list_uri();
             app.play(
                 if context.is_empty() {
@@ -387,6 +505,9 @@ impl App {
         let app = self.clone();
         window.on_play_all(move |shuffle| {
             let Some(window) = app.window.upgrade() else { return };
+            if window.get_list_kind() == ListKind::Files {
+                return app.play_files(None, shuffle);
+            }
             let mut songs: Vec<Song> = window.get_songs().iter().collect();
             if shuffle {
                 mix(&mut songs);
@@ -432,6 +553,9 @@ impl App {
 
     fn open_list(&self, source: Source) {
         *self.last_list.lock().unwrap() = source.clone();
+        if source.files {
+            return self.open_files();
+        }
         let (kind, title) = match source.id {
             Some(_) => (ListKind::Playlist, source.title),
             None => (ListKind::Liked, "Liked songs".into()),
@@ -440,6 +564,56 @@ impl App {
         self.background(move |app| {
             let result = app.api.tracks(source.id.as_deref(), |tracks| app.add_songs(ticket, tracks));
             app.end_list(ticket, result);
+        });
+    }
+
+    fn open_files(&self) {
+        let folder = std::fs::read_to_string(&*self.folder_file).ok().map(PathBuf::from);
+        let ticket = self.begin_list(ListKind::Files, "Files".into(), SharedString::new());
+        let has_folder = folder.is_some();
+        self.ui(move |w| w.set_has_folder(has_folder));
+        self.background(move |app| {
+            // Another list may already be open, but never another scan's songs.
+            let mut known = Vec::new();
+            {
+                let mut files = app.files.lock().unwrap();
+                if app.latest_list.load(SeqCst) == ticket {
+                    known = std::mem::take(&mut *files);
+                }
+            }
+            let result = folder.map_or(Ok(()), |folder| {
+                files::scan(&folder, known, |found| {
+                    let mut files = app.files.lock().unwrap();
+                    if app.latest_list.load(SeqCst) != ticket {
+                        return false;
+                    }
+                    files.extend_from_slice(&found);
+                    app.add_songs(ticket, found.into_iter().map(|e| e.track).collect())
+                })
+            });
+            app.end_list(ticket, result.map_err(ApiError::Other));
+        });
+    }
+
+    fn choose_folder(&self) {
+        if self.choosing.swap(true, SeqCst) {
+            return;
+        }
+        self.background(|app| {
+            let old = std::fs::read_to_string(&*app.folder_file).ok().map(PathBuf::from);
+            let music = || std::env::var_os("USERPROFILE").map(|home| PathBuf::from(home).join("Music"));
+            let mut dialog = rfd::FileDialog::new().set_title("Choose a folder with music");
+            if let Some(start) = old.filter(|f| f.is_dir()).or_else(music) {
+                dialog = dialog.set_directory(start);
+            }
+            let chosen = dialog.pick_folder();
+            app.choosing.store(false, SeqCst);
+            let Some(folder) = chosen else { return };
+            let saved = folder.to_str().ok_or("its name has unusual characters".to_owned());
+            match saved.and_then(|f| std::fs::write(&*app.folder_file, f).map_err(|e| e.to_string())) {
+                Ok(()) => app.open_list(Source { files: true, ..Source::default() }),
+                Err(e) => app.message(format!("Could not remember this folder: {e}")),
+            }
         });
     }
 
@@ -536,14 +710,15 @@ impl App {
     fn wake_player(&self) {
         if !self.state.lock().unwrap().active {
             let _ = self.commands.send(Command::Activate);
-            let deadline = Instant::now() + ACTIVATE_LIMIT;
-            while !self.state.lock().unwrap().active && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(100));
-            }
+            wait_until(ACTIVATE_LIMIT, || self.state.lock().unwrap().active);
         }
     }
 
     fn play_now(&self, ticket: u64, start: &Start, shuffle: bool) -> Result<(), ApiError> {
+        if *self.files_on.lock().unwrap() {
+            self.command(Command::Pause);
+            wait_until(SILENCE_LIMIT, || !self.file_state.lock().unwrap().playing);
+        }
         self.wake_player();
         let device = self
             .api
@@ -555,7 +730,9 @@ impl App {
         if shuffle {
             let _ = self.commands.send(Command::Shuffle(true));
         }
-        self.api.play(&device, start)
+        self.api.play(&device, start)?;
+        self.leave_files();
+        Ok(())
     }
 
     fn connect_player(&self, window: &MainWindow) {
@@ -563,19 +740,20 @@ impl App {
         let on = |make: fn(&State) -> Command| {
             let app = self.clone();
             move || {
-                let command = make(&app.state.lock().unwrap());
-                let _ = app.commands.send(command);
+                let command = make(&app.current());
+                app.command(command);
             }
         };
         let app = self.clone();
         window.on_toggle_play(move || {
-            if app.state.lock().unwrap().playing {
-                let _ = app.commands.send(Command::Pause);
-                return;
+            if app.current().playing {
+                return app.command(Command::Pause);
             }
             app.background(|app| {
-                app.wake_player();
-                let _ = app.commands.send(Command::Play);
+                if !*app.files_on.lock().unwrap() {
+                    app.wake_player();
+                }
+                app.command(Command::Play);
             });
         });
         window.on_next(on(|_| Command::Next));
@@ -591,9 +769,9 @@ impl App {
 
         let app = self.clone();
         window.on_seek(move |fraction| {
-            let duration = app.state.lock().unwrap().duration_ms;
+            let duration = app.current().duration_ms;
             if duration > 0 {
-                let _ = app.commands.send(Command::Seek((duration as f64 * fraction as f64) as u64));
+                app.command(Command::Seek((duration as f64 * fraction as f64) as u64));
                 // Move at once instead of jumping back until Soloist confirms.
                 app.window.unwrap().set_progress(fraction);
             }
@@ -601,7 +779,7 @@ impl App {
 
         let app = self.clone();
         window.on_change_volume(move |fraction| {
-            let _ = app.commands.send(Command::Volume((fraction * 100.0).round() as u8));
+            app.command(Command::Volume((fraction * 100.0).round() as u8));
             app.window.unwrap().set_volume(fraction);
         });
 
@@ -619,7 +797,7 @@ impl App {
         let app = self.clone();
         window.on_tick(move || {
             let window = app.window.unwrap();
-            show_position(&window, &app.state.lock().unwrap());
+            show_position(&window, &app.current());
             // The window was moved to a screen with another scaling.
             if window.get_shown() && GALLERY.with_borrow(|g| g.scale) != window.window().scale_factor() {
                 paint_backdrop(&window, false);
@@ -893,6 +1071,18 @@ fn fill_rows<T: HasCover>(
     missing
 }
 
+/// Returns false if it took too long.
+fn wait_until(limit: Duration, done: impl Fn() -> bool) -> bool {
+    let deadline = Instant::now() + limit;
+    while !done() {
+        if Instant::now() > deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    true
+}
+
 /// Puts the songs in random order.
 fn mix<T>(items: &mut [T]) {
     for i in (1..items.len()).rev() {
@@ -924,6 +1114,7 @@ fn show(window: &MainWindow, state: &State) {
     window.set_track_title(state.title.as_str().into());
     window.set_track_uri(state.uri.as_str().into());
     window.set_artist(state.artist.as_str().into());
+    window.set_is_file(files::path_of(&state.uri).is_some());
     window.set_playing(state.playing);
     window.set_shuffle(state.shuffle);
     window.set_repeat(match state.repeat {

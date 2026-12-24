@@ -1,6 +1,6 @@
 [package]
 name = "pebble"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2021"
 description = "A small Spotify player for Windows"
 license = "MIT"
@@ -12,13 +12,17 @@ slint = { version = "1.19", default-features = false, features = ["std", "compat
 tungstenite = { version = "0.28", default-features = false, features = ["handshake"] }
 serde_json = "1"
 ureq = "3"
-image = { version = "0.25", default-features = false, features = ["jpeg"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 keyring = { version = "3", default-features = false, features = ["windows-native"] }
 sha2 = "0.10"
 base64 = "0.22"
 getrandom = "0.3"
 open = "5"
 win32job = "2"
+# For the Files section: sound, tags and the folder dialog.
+rodio = { version = "0.23", default-features = false, features = ["playback", "flac", "mp3", "mp4", "symphonia-alac", "vorbis", "wav"] }
+lofty = "0.26"
+rfd = { version = "0.18", default-features = false }
 zip = { version = "9", default-features = false, features = ["deflate"] }
 
 [build-dependencies]
@@ -31,4 +35,5 @@ opt-level = 3
 lto = true
 codegen-units = 1
 strip = true
-panic = "abort"
+# No panic = "abort": a damaged music file can make the audio libraries panic,
+# which must end the song and not Pebble.
