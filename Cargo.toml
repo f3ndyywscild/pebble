@@ -1,6 +1,6 @@
 [package]
 name = "pebble"
-version = "0.10.1"
+version = "0.11.0"
 edition = "2021"
 description = "A small Spotify player for Windows"
 license = "MIT"
@@ -23,6 +23,7 @@ win32job = "2"
 rodio = { version = "0.23", default-features = false, features = ["playback", "flac", "mp3", "mp4", "symphonia-alac", "vorbis", "wav"] }
 lofty = "0.26"
 rfd = { version = "0.18", default-features = false }
+windows-sys = { version = "0.61", features = ["Win32_Globalization"] }
 zip = { version = "9", default-features = false, features = ["deflate"] }
 
 [build-dependencies]

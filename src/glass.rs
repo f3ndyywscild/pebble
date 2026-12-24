@@ -305,9 +305,9 @@ fn noise(x: u32, y: u32) -> f32 {
     (n >> 16) as f32 / 65536.0
 }
 
-/// A piece of the background that gets solid towards the bottom. Laid over the
-/// end of a list, it lets the rows fade out.
-pub fn fade(picture: &SharedPixelBuffer<Rgb8Pixel>, area: Pane) -> SharedPixelBuffer<Rgba8Pixel> {
+/// A piece of the background that gets solid towards the bottom, or towards the
+/// top. Laid over the end of a list, it lets the rows fade out.
+pub fn fade(picture: &SharedPixelBuffer<Rgb8Pixel>, area: Pane, upwards: bool) -> SharedPixelBuffer<Rgba8Pixel> {
     let left = (area.x.max(0.0) as u32).min(picture.width());
     let top = (area.y.max(0.0) as u32).min(picture.height());
     let width = (area.width.max(0.0) as u32).min(picture.width() - left);
@@ -318,7 +318,8 @@ pub fn fade(picture: &SharedPixelBuffer<Rgb8Pixel>, area: Pane) -> SharedPixelBu
     }
     let source = picture.as_slice().chunks(picture.width() as usize).skip(top as usize);
     for (y, (row, from)) in piece.make_mut_slice().chunks_mut(width as usize).zip(source).enumerate() {
-        let a = (255 * (y as u32 + 1) / height) as u8;
+        let step = if upwards { height - y as u32 } else { y as u32 + 1 };
+        let a = (255 * step / height) as u8;
         for (to, p) in row.iter_mut().zip(&from[left as usize..]) {
             *to = Rgba8Pixel { r: p.r, g: p.g, b: p.b, a };
         }
@@ -354,11 +355,11 @@ mod tests {
     }
 
     #[test]
-    fn small_text_is_readable_on_every_cover() {
-        // Theme.muted and Theme.selected in widgets.slint: color and strength.
-        // Pointing at a row changes it less than selecting it.
-        let dark = (false, ([255.0, 255.0, 255.0], 0.75), ([255.0, 255.0, 255.0], 0.12));
-        let light = (true, ([23.0, 21.0, 28.0], 0.78), ([23.0, 21.0, 28.0], 0.08));
+    fn text_is_readable_on_every_cover() {
+        // Theme.muted, Theme.dim and Theme.selected in widgets.slint: strengths
+        // of the same color. Pointing at a row changes it less than selecting it.
+        let dark = (false, [255.0, 255.0, 255.0], 0.75, 0.55, 0.12);
+        let light = (true, [23.0, 21.0, 28.0], 0.78, 0.6, 0.08);
         let over = |back: Color, (color, strength): (Color, f32)| -> Color {
             std::array::from_fn(|c| back[c] + (color[c] - back[c]) * strength)
         };
@@ -372,7 +373,7 @@ mod tests {
         ];
         let mut backdrops: Vec<_> = covers.into_iter().map(|c| Backdrop::new(&cover(c))).collect();
         backdrops.push(Backdrop::default());
-        for (is_light, muted, selected) in [dark, light] {
+        for (is_light, color, muted, dim, selected) in [dark, light] {
             for (n, backdrop) in backdrops.iter().enumerate() {
                 let picture = paint(backdrop, is_light, 240, 160, 1.0, &[PANE]);
                 for (i, p) in picture.as_slice().iter().enumerate() {
@@ -382,10 +383,16 @@ mod tests {
                         continue;
                     }
                     let plain = [p.r, p.g, p.b].map(f32::from);
-                    for back in [plain, over(plain, selected)] {
-                        let (a, b) = (luminance(over(back, muted)), luminance(back));
-                        let contrast = (a.max(b) + 0.05) / (a.min(b) + 0.05);
-                        assert!(contrast >= 4.5, "light {is_light}, cover {n} at {x},{y}: {back:?} gives {contrast}");
+                    for back in [plain, over(plain, (color, selected))] {
+                        // Large text may stand out less.
+                        for (strength, enough) in [(muted, 4.5), (dim, 3.0)] {
+                            let (a, b) = (luminance(over(back, (color, strength))), luminance(back));
+                            let contrast = (a.max(b) + 0.05) / (a.min(b) + 0.05);
+                            assert!(
+                                contrast >= enough,
+                                "light {is_light}, cover {n} at {x},{y}: {back:?} gives {contrast}"
+                            );
+                        }
                     }
                 }
             }
@@ -427,7 +434,7 @@ mod tests {
         for (width, height) in [(0, 0), (1, 1), (3, 700), (700, 3)] {
             let picture = paint(&backdrop, true, width, height, 1.5, &[PANE]);
             assert_eq!((picture.width(), picture.height()), (width, height));
-            fade(&picture, PANE);
+            fade(&picture, PANE, false);
         }
         assert!(Backdrop::new(&SharedPixelBuffer::new(0, 0)).cover.is_empty());
         Backdrop::new(&SharedPixelBuffer::new(3, 2));
@@ -436,9 +443,12 @@ mod tests {
     #[test]
     fn fades_from_clear_to_solid() {
         let picture = paint(&Backdrop::default(), false, 240, 160, 1.0, &[]);
-        let piece = fade(&picture, Pane { x: 10.0, y: 100.0, width: 50.0, height: 20.0, radius: 0.0 });
+        let area = Pane { x: 10.0, y: 100.0, width: 50.0, height: 20.0, radius: 0.0 };
+        let piece = fade(&picture, area, false);
         assert_eq!((piece.width(), piece.height()), (50, 20));
         assert!(piece.as_slice()[0].a < 20);
         assert_eq!(piece.as_slice()[19 * 50].a, 255);
+        let piece = fade(&picture, area, true);
+        assert!(piece.as_slice()[0].a == 255 && piece.as_slice()[19 * 50].a < 20);
     }
 }

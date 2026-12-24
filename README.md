@@ -1,7 +1,8 @@
 # Pebble
 
 A small, fast Spotify player for Windows and Android. No account with us, no
-servers of ours, no tracking: Pebble only talks to Spotify.
+servers of ours, no tracking: Pebble only talks to Spotify and, if you open the
+lyrics on Windows, to lrclib.net.
 
 ![Pebble on Windows](docs/windows.png)
 
@@ -15,6 +16,8 @@ servers of ours, no tracking: Pebble only talks to Spotify.
 - On Windows a choice of where to play (the button beside the volume): speakers,
   headphones, or Spotify on another device, which Pebble then controls
 - On Windows also your own music files, in a section of their own (see below)
+- On Windows also lyrics that follow the song: the microphone in the bar at the
+  bottom, or Ctrl+L (see below)
 - A window drawn without a browser engine, with a light and a dark theme
 - Stays in the Windows tray, or in the background of your phone, while music plays
 
@@ -52,6 +55,22 @@ Files are kept apart from Spotify on purpose, because
 [Spotify's rules](https://developer.spotify.com/policy) forbid mixing its music
 with other audio: they have their own list and queue,
 the search does not cover them, and one stops before the other starts.
+
+## Lyrics (Windows)
+
+The microphone in the bar at the bottom shows the words of the song that plays.
+If they come with times, the current line lights up, and a click on a line jumps
+to it. For your own files Pebble takes an `.lrc` file with the same name beside
+the song or the lyrics in the song's tags, and prefers those with times. For all
+other songs it asks [lrclib.net](https://lrclib.net), a free collection that
+anybody can add to, so some lyrics are wrong or missing.
+
+**This goes against Spotify's rules.** Its
+[developer policy](https://developer.spotify.com/policy) does not allow showing
+content from other services together with its music, and names lyrics as an
+example. Spotify could therefore block your Client ID or your Soloist key. If you
+do not want to risk that, leave the lyrics closed: Pebble only looks for them
+while they are open.
 
 ## Building it
 
@@ -103,7 +122,8 @@ What it keeps, only on your device:
 | Which requests Spotify has limited, and until when | `.pebble` in your user folder | the app's private storage |
 | Soloist, its key, its own sign-in and downloaded songs | `.pebble\soloist` in your user folder | – |
 
-Your music files are only read, never changed or sent anywhere. Files that are
+Your music files are only read, never changed or sent anywhere; only the title,
+artist and length of a song can go to lrclib.net, as described below. Files that are
 only in the cloud, for example in OneDrive, are listed by name and downloaded by
 Windows when you play them.
 
@@ -118,6 +138,12 @@ only takes the account's ID from that answer.
 What it connects to: Spotify's sign-in, Web API, picture servers and, for the
 sound, Soloist (Windows) or the Web Playback SDK (Android). What Spotify learns
 from that is covered by [Spotify's privacy policy](https://www.spotify.com/privacy).
+
+On Windows, while the lyrics are open, also lrclib.net. It gets the title, the
+artist and the length of the song that plays, Pebble's name and version, and, like
+every server, your internet address. It gets nothing about your Spotify account.
+Files with their own lyrics and files without an artist in their tags are not
+looked up. Pebble keeps the lyrics only until it ends.
 
 ### Signing out and deleting everything
 

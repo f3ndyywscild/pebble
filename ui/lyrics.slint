@@ -1,0 +1,165 @@
+import { TextButton, Theme } from "widgets.slint";
+
+export struct LyricLine {
+    // When it is sung, in milliseconds; 0 if nobody knows.
+    at: int,
+    // Empty between verses.
+    text: string,
+}
+
+// A line with a time. Clicking it goes there.
+component TimedLine inherits Rectangle {
+    in property <string> text;
+    in property <bool> current;
+    in property <bool> enabled;
+    // The view shall bring this line to its middle.
+    in property <bool> aimed;
+    callback clicked();
+    callback show-at(length);
+
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if (root.enabled) { root.clicked(); } }
+
+    border-radius: 14px;
+    background: touch.has-hover && root.enabled ? Theme.hover : transparent;
+    changed aimed => { if (root.aimed) { root.show-at(root.y + root.height / 2); } }
+
+    HorizontalLayout {
+        padding: 8px;
+        padding-left: 14px;
+        padding-right: 24px;
+        Text {
+            text: root.text != "" ? root.text : "\u{266a}";
+            accessible-role: none;
+            font-family: "Segoe UI Variable Display";
+            font-size: 26px;
+            font-weight: 600;
+            color: root.current ? Theme.text : Theme.dim;
+            animate color { duration: 200ms; }
+            wrap: word-wrap;
+        }
+    }
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: MouseCursor.pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+// The words of a song. If they have times, they scroll along with it.
+export component LyricsView inherits Rectangle {
+    in property <[LyricLine]> lines;
+    // Changes with every new text.
+    in property <int> number;
+    in property <bool> synced;
+    in property <int> current;
+    // Stands here while there are no lines.
+    in property <string> note;
+    in property <bool> failed;
+    in property <bool> ready;
+    callback chosen(int);
+    callback look-again();
+    // How much of the text is out of sight above and below.
+    out property <length> above: -flick.content-y;
+    out property <length> below: flick.content-height + flick.content-y - flick.height;
+
+    // Lines can only say where they are once they have been laid out.
+    property <int> settled;
+    property <int> arrived;
+    // False while the user looks around.
+    property <bool> following: true;
+    property <length> middle;
+
+    function follow() {
+        if (root.following) {
+            flick.scroll-to({ x: 0px, y: root.middle - flick.height * 0.42 }, root.arrived == root.number ? ScrollBehavior.smooth : ScrollBehavior.instant);
+            root.arrived = root.number;
+        }
+    }
+    changed number => {
+        root.following = true;
+        flick.scroll-to({ x: 0px, y: 0px }, ScrollBehavior.instant);
+    }
+    // Lines may wrap anew, so the current one has to say again where it is.
+    changed width => { root.settled = root.number - 1; }
+    changed height => { root.settled = root.number - 1; }
+    Timer {
+        interval: 50ms;
+        running: root.visible && root.settled != root.number;
+        triggered => { root.settled = root.number; }
+    }
+    pause := Timer {
+        interval: 4s;
+        running: false;
+        triggered => {
+            self.stop();
+            root.following = true;
+            root.follow();
+        }
+    }
+
+    clip: true;
+    flick := Flickable {
+        width: 100%;
+        height: 100%;
+        content-width: self.width;
+        content-height: max(self.height, column.preferred-height);
+        flicked => {
+            if (root.synced) {
+                root.following = false;
+                pause.start();
+                pause.restart();
+            }
+        }
+        column := VerticalLayout {
+            y: 0;
+            width: flick.width;
+            height: self.preferred-height;
+            // Leaves room to bring the first and the last line to the middle.
+            padding-top: root.synced ? flick.height * 0.36 : 4px;
+            padding-bottom: root.synced ? flick.height * 0.5 : 48px;
+            for line[i] in root.synced ? root.lines : []: TimedLine {
+                text: line.text;
+                current: i == root.current;
+                aimed: self.current && root.settled == root.number;
+                enabled: root.ready;
+                show-at(y) => { root.middle = y; root.follow(); }
+                clicked => {
+                    pause.stop();
+                    root.following = true;
+                    if (self.current) { root.follow(); }
+                    root.chosen(i);
+                }
+            }
+            for line in root.synced ? [] : root.lines: HorizontalLayout {
+                padding-left: 14px;
+                padding-right: 24px;
+                padding-bottom: 6px;
+                Text {
+                    text: line.text;
+                    font-size: 19px;
+                    color: Theme.text;
+                    wrap: word-wrap;
+                }
+            }
+        }
+    }
+
+    if root.lines.length == 0: VerticalLayout {
+        alignment: center;
+        spacing: 14px;
+        Text {
+            text: root.note;
+            font-size: 14px;
+            color: Theme.muted;
+            horizontal-alignment: center;
+            wrap: word-wrap;
+        }
+        if root.failed: HorizontalLayout {
+            alignment: center;
+            TextButton { text: "Try again"; clicked => { root.look-again(); } }
+        }
+    }
+}

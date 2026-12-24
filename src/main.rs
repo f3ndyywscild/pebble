@@ -8,6 +8,7 @@ mod files;
 mod glass;
 mod instance;
 mod jukebox;
+mod lyrics;
 mod outputs;
 mod remote;
 mod soloist;
@@ -17,6 +18,7 @@ use api::{Api, ApiError, Artist, Header, Item, Playlist, Start, Track};
 use covers::{Cache, Cover, Loader};
 use engine::{Engine, Notice, DEVICE_NAME};
 use jukebox::Order;
+use lyrics::{Found, Lyrics, Problem};
 use outputs::Choice;
 use remote::Device;
 use slint::winit_030::{winit, WinitWindowAccessor};
@@ -55,6 +57,13 @@ const DEVICES_LIMIT: Duration = Duration::from_millis(1500);
 const RESTART_LIMIT: Duration = Duration::from_secs(20);
 /// How long one player gets to fall silent before the other one starts.
 const SILENCE_LIMIT: Duration = Duration::from_secs(4);
+/// A song has to stay for so long before its lyrics are looked for.
+const LYRICS_DELAY: Duration = Duration::from_millis(250);
+/// Lines light up a little early, which looks right and makes up for players
+/// that jump to a line not quite exactly.
+const LYRICS_LEAD: u64 = 200;
+/// How long a clicked line stays lit until the player has jumped there.
+const JUMP_LIMIT: Duration = Duration::from_millis(1500);
 
 fn main() -> Result<(), slint::PlatformError> {
     // Not in AppData: programs started by packaged apps see a private copy of it.
@@ -84,6 +93,7 @@ fn main() -> Result<(), slint::PlatformError> {
     let (orders, order_queue) = channel();
     let (remote, remote_queue) = channel();
     let (current_covers, cover_queue) = channel();
+    let (lyrics_wanted, lyrics_queue) = channel();
     let output = Arc::new(Choice::load(root.join("sound_output.txt")));
     let app = App {
         window: window.as_weak(),
@@ -116,10 +126,14 @@ fn main() -> Result<(), slint::PlatformError> {
         controls: Arc::default(),
         current_covers,
         shown_cover: Arc::default(),
+        lyrics_wanted,
+        lyrics_of: Arc::default(),
+        lyrics: Arc::new(lyrics::Finder::new()),
         output,
         output_change: Arc::default(),
     };
     app.background(move |app| load_current_cover(cover_queue, &app));
+    app.background(move |app| load_lyrics(lyrics_queue, &app));
     app.start_jukebox(order_queue);
     app.start_remote(remote_queue);
     app.connect_setup(&window);
@@ -184,6 +198,13 @@ enum Controls {
     Remote(Device),
 }
 
+/// The address of a song, its title and artist, which can arrive after the address.
+type SongKey = (String, String, String);
+
+fn key_of(state: &State) -> SongKey {
+    (state.uri.clone(), state.title.clone(), state.artist.clone())
+}
+
 #[derive(Clone)]
 struct App {
     window: Weak<MainWindow>,
@@ -214,6 +235,10 @@ struct App {
     controls: Arc<Mutex<Controls>>,
     current_covers: Sender<String>,
     shown_cover: Arc<Mutex<String>>,
+    lyrics_wanted: Sender<State>,
+    /// The song whose lyrics are open, or on their way.
+    lyrics_of: Arc<Mutex<Option<SongKey>>>,
+    lyrics: Arc<lyrics::Finder>,
     /// Where both players are heard.
     output: Arc<Choice>,
     /// Held while the players move to another output.
@@ -343,6 +368,7 @@ impl App {
             latest.fetch_add(1, SeqCst);
         }
         self.history.lock().unwrap().clear();
+        self.lyrics.forget();
         {
             let mut controls = self.controls.lock().unwrap();
             *controls = Controls::Here;
@@ -356,6 +382,7 @@ impl App {
             app.ui(move |w| {
                 w.set_busy(false);
                 w.set_loading(false);
+                w.set_lyrics_open(false);
                 replace_songs(&w, Vec::new());
                 replace_playlists(&w, Vec::new());
                 w.set_signed_in(false);
@@ -449,6 +476,7 @@ impl App {
         self.ui(move |w| {
             let state = app.current();
             show(&w, &state);
+            app.follow_lyrics(&w, &state);
             w.set_elsewhere(match app.controls() {
                 Controls::Remote(device) => device.name.into(),
                 _ => SharedString::new(),
@@ -462,6 +490,25 @@ impl App {
                 let _ = app.current_covers.send(state.cover_url);
             }
         });
+    }
+
+    /// Asks for the words of the current song while they are open, and drops
+    /// them when they are not needed.
+    fn follow_lyrics(&self, window: &MainWindow, state: &State) {
+        let open = window.get_lyrics_open() && window.get_shown();
+        let song = open.then(|| key_of(state));
+        let mut shown = self.lyrics_of.lock().unwrap();
+        if *shown == song {
+            return;
+        }
+        let known = !state.uri.is_empty();
+        shown.clone_from(&song);
+        drop(shown);
+        let note = if known { "Looking for lyrics..." } else { "Start a song to see its lyrics." };
+        show_lyrics(window, Lyrics::default(), note);
+        if open && known {
+            let _ = self.lyrics_wanted.send(state.clone());
+        }
     }
 
     /// Tells the player the controls belong to.
@@ -729,6 +776,7 @@ impl App {
                 history.remove(0);
             }
         }
+        self.ui(|w| w.set_lyrics_open(false));
         self.show_list();
     }
 
@@ -740,6 +788,7 @@ impl App {
             }
             history.pop();
         }
+        self.ui(|w| w.set_lyrics_open(false));
         self.show_list();
     }
 
@@ -1313,6 +1362,24 @@ impl App {
         });
 
         let app = self.clone();
+        window.on_lyrics_toggled(move || app.follow_lyrics(&app.window.unwrap(), &app.current()));
+        let app = self.clone();
+        window.on_look_again(move || {
+            *app.lyrics_of.lock().unwrap() = None;
+            app.follow_lyrics(&app.window.unwrap(), &app.current());
+        });
+        let app = self.clone();
+        window.on_lyrics_tick(move || show_line(&app.window.unwrap(), &app.current()));
+        let app = self.clone();
+        window.on_choose_line(move |index| {
+            let window = app.window.unwrap();
+            let Some(line) = window.get_lyrics().row_data(index as usize) else { return };
+            app.command(Command::Seek(line.at as u64));
+            JUMP.set(Some((Instant::now(), index)));
+            window.set_lyrics_line(index);
+        });
+
+        let app = self.clone();
         window.on_change_volume(move |fraction| {
             app.command(Command::Volume((fraction * 100.0).round() as u8));
             app.window.unwrap().set_volume(fraction);
@@ -1332,7 +1399,9 @@ impl App {
         let app = self.clone();
         window.on_tick(move || {
             let window = app.window.unwrap();
-            show_position(&window, &app.current());
+            let state = app.current();
+            show_position(&window, &state);
+            app.follow_lyrics(&window, &state);
             // The window was moved to a screen with another scaling.
             if window.get_shown() && GALLERY.with_borrow(|g| g.scale) != window.window().scale_factor() {
                 paint_backdrop(&window, false);
@@ -1368,6 +1437,7 @@ impl App {
             }
             if window.get_page() == Page::Player {
                 window.set_shown(false);
+                window.invoke_lyrics_toggled();
                 window.invoke_view_changed();
                 paint_backdrop(&window, false);
             } else {
@@ -1453,10 +1523,11 @@ fn paint_backdrop(window: &MainWindow, blend: bool) {
     };
     let light = window.global::<Theme>().get_light();
     let picture = GALLERY.with_borrow(|g| glass::paint(&g.backdrop, light, size.width, size.height, scale, &panes));
-    let end = |pane: Pane| Image::from_rgba8(glass::fade(&picture, place(pane)));
+    let end = |pane: Pane, upwards| Image::from_rgba8(glass::fade(&picture, place(pane), upwards));
     let backdrop = Backdrop {
-        songs_end: end(window.get_songs_end()),
-        playlists_end: end(window.get_playlists_end()),
+        songs_end: end(window.get_songs_end(), false),
+        playlists_end: end(window.get_playlists_end(), false),
+        lyrics_top: end(window.get_lyrics_top(), true),
         picture: Image::from_rgb8(picture.clone()),
     };
     let second = window.get_second_in_front() != blend;
@@ -1718,7 +1789,44 @@ fn show(window: &MainWindow, state: &State) {
     show_position(window, state);
 }
 
+/// The note stands in place of the lines while there are none.
+fn show_lyrics(window: &MainWindow, lyrics: Lyrics, note: &str) {
+    JUMP.set(None);
+    window.set_lyrics_line(-1);
+    window.set_lyrics_synced(lyrics.synced);
+    window.set_lyrics_online(lyrics.online);
+    window.set_lyrics_failed(false);
+    window.set_lyrics_note(note.into());
+    let lines = lyrics.lines.into_iter();
+    let lines = lines.map(|l| LyricLine { at: l.at_ms.min(i32::MAX as u64) as i32, text: l.text.into() });
+    window.set_lyrics(Rc::new(VecModel::from_iter(lines)).into());
+    window.set_lyrics_number(window.get_lyrics_number().wrapping_add(1));
+}
+
+thread_local! {
+    /// The line the user clicked, until the player gets there.
+    static JUMP: Cell<Option<(Instant, i32)>> = const { Cell::new(None) };
+}
+
+/// Lights the line that is sung now.
+fn show_line(window: &MainWindow, state: &State) {
+    if !window.get_lyrics_synced() {
+        return;
+    }
+    let position = state.position_now(now_ms()) + LYRICS_LEAD;
+    let line = lyrics::current(window.get_lyrics().iter().map(|l| l.at as u64), position);
+    let line = line.map_or(-1, |l| l as i32);
+    if let Some((since, target)) = JUMP.get() {
+        if line != target && since.elapsed() < JUMP_LIMIT {
+            return;
+        }
+        JUMP.set(None);
+    }
+    window.set_lyrics_line(line);
+}
+
 fn show_position(window: &MainWindow, state: &State) {
+    show_line(window, state);
     let position = state.position_now(now_ms());
     window.set_elapsed(clock(position).into());
     window.set_progress(if state.duration_ms > 0 { position as f32 / state.duration_ms as f32 } else { 0.0 });
@@ -1751,6 +1859,42 @@ fn load_current_cover(queue: Receiver<String>, app: &App) {
             GALLERY.with_borrow_mut(|g| g.backdrop = backdrop);
             paint_backdrop(&window, true);
             window.set_cover(pixels.map(Image::from_rgb8).unwrap_or_default());
+        });
+    }
+}
+
+/// Finds the words of the songs that are played while the lyrics are open.
+fn load_lyrics(queue: Receiver<State>, app: &App) {
+    while let Ok(mut song) = queue.recv() {
+        while let Ok(newer) = queue.recv_timeout(LYRICS_DELAY) {
+            song = newer;
+        }
+        let key = Some(key_of(&song));
+        let wanted = || *app.lyrics_of.lock().unwrap() == key;
+        if !wanted() {
+            continue;
+        }
+        let found = app.lyrics.find(&song, wanted);
+        let shown = app.lyrics_of.clone();
+        let app = app.clone();
+        app.clone().ui(move |w| {
+            if *shown.lock().unwrap() != key {
+                return;
+            }
+            match found {
+                Ok(Found::Words(lyrics)) => show_lyrics(&w, lyrics, ""),
+                Ok(Found::Instrumental) => show_lyrics(&w, Lyrics::default(), "This song has no words."),
+                Ok(Found::Nothing) => show_lyrics(&w, Lyrics::default(), "No lyrics found for this song."),
+                Err(Problem::Unwanted) => return,
+                Err(problem) => {
+                    let busy = problem == Problem::Busy;
+                    let note =
+                        if busy { "lrclib.net is busy. Try again in a minute." } else { "Could not reach lrclib.net." };
+                    show_lyrics(&w, Lyrics::default(), note);
+                    w.set_lyrics_failed(true);
+                }
+            }
+            show_line(&w, &app.current());
         });
     }
 }

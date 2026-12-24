@@ -5,19 +5,22 @@ use lofty::config::ParseOptions;
 use lofty::file::{AudioFile, TaggedFile, TaggedFileExt};
 use lofty::picture::PictureType;
 use lofty::probe::Probe;
-use lofty::tag::Accessor;
+use lofty::tag::{Accessor, ItemKey};
 use std::collections::HashMap;
 use std::fs::{self, Metadata};
 use std::os::windows::fs::MetadataExt;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
+use windows_sys::Win32::Globalization::{MultiByteToWideChar, CP_ACP, MB_ERR_INVALID_CHARS};
 
 /// Marks the addresses of files, so they are never taken for songs on Spotify.
 pub const SCHEME: &str = "file:";
 const TYPES: [&str; 5] = ["mp3", "flac", "m4a", "ogg", "wav"];
 const FOLDER_COVERS: [&str; 3] = ["cover.jpg", "folder.jpg", "cover.png"];
 const BATCH: usize = 50;
+/// Lyrics are far smaller; anything else is not worth reading.
+const MAX_LYRICS: u64 = 1 << 20;
 /// Reading such a file would download it, for example from OneDrive.
 const ONLY_ONLINE: u32 = 0x0040_0000 | 0x0004_0000 | 0x0000_1000;
 
@@ -135,9 +138,51 @@ pub fn cover(path: &Path) -> Option<Vec<u8>> {
     })
 }
 
+/// The texts with the words of a song: one in a file beside it, and those in its tags.
+pub fn lyrics(path: &Path) -> Vec<String> {
+    let beside = path.with_extension("lrc");
+    let small = |m: Metadata| m.is_file() && is_here(&m) && m.len() <= MAX_LYRICS;
+    let beside = fs::metadata(&beside).is_ok_and(small).then(|| fs::read(&beside).ok()).flatten();
+    let mut texts: Vec<_> = beside.and_then(decode).into_iter().collect();
+    if fs::metadata(path).is_ok_and(|m| is_here(&m)) {
+        let tagged = read_tags(path, false);
+        for tag in tagged.iter().flat_map(|t| t.tags()) {
+            for key in [ItemKey::Lyrics, ItemKey::UnsyncLyrics] {
+                let small = tag.get_strings(key).filter(|t| t.len() as u64 <= MAX_LYRICS);
+                texts.extend(small.map(str::to_owned));
+            }
+        }
+    }
+    texts
+}
+
+/// Reads UTF-8, UTF-16 if it is marked, and else what this Windows used before.
+fn decode(bytes: Vec<u8>) -> Option<String> {
+    let wide = |of: fn([u8; 2]) -> u16| bytes[2..].as_chunks().0.iter().map(|b| of(*b)).collect::<Vec<_>>();
+    match bytes {
+        _ if bytes.starts_with(&[0xff, 0xfe]) => String::from_utf16(&wide(u16::from_le_bytes)).ok(),
+        _ if bytes.starts_with(&[0xfe, 0xff]) => String::from_utf16(&wide(u16::from_be_bytes)).ok(),
+        _ => String::from_utf8(bytes).or_else(|e| old_text(e.as_bytes()).ok_or(())).ok(),
+    }
+}
+
+/// Text in the old encoding of this computer, such as 1251 for Russian.
+fn old_text(bytes: &[u8]) -> Option<String> {
+    let length = i32::try_from(bytes.len()).ok()?;
+    // No encoding makes more units of UTF-16 than it has bytes.
+    let mut wide = vec![0u16; bytes.len()];
+    // SAFETY: both buffers live through the call and are as long as it is told.
+    let written =
+        unsafe { MultiByteToWideChar(CP_ACP, MB_ERR_INVALID_CHARS, bytes.as_ptr(), length, wide.as_mut_ptr(), length) };
+    wide.truncate(usize::try_from(written).ok().filter(|n| *n > 0)?);
+    String::from_utf16(&wide).ok()
+}
+
 #[cfg(test)]
 pub mod tests {
     use super::*;
+    use lofty::config::WriteOptions;
+    use lofty::tag::{Tag, TagExt, TagType};
 
     /// A quiet second as a WAV file.
     pub fn silence() -> Vec<u8> {
@@ -196,6 +241,39 @@ pub mod tests {
 
         fs::remove_dir_all(&root).unwrap();
         assert!(scan(&root, Vec::new(), |_| true).is_err());
+    }
+
+    #[test]
+    fn reads_lyrics_in_and_beside_a_file() {
+        let folder = std::env::temp_dir().join(format!("pebble-words-{}", std::process::id()));
+        fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("a.wav");
+        fs::write(&path, silence()).unwrap();
+        assert!(lyrics(&path).is_empty());
+        let mut tag = Tag::new(TagType::Id3v2);
+        tag.insert_text(ItemKey::UnsyncLyrics, "inside".into());
+        tag.save_to_path(&path, WriteOptions::default()).unwrap();
+        assert_eq!(lyrics(&path), ["inside"]);
+        fs::write(folder.join("a.lrc"), "beside").unwrap();
+        assert_eq!(lyrics(&path), ["beside", "inside"]);
+        fs::write(folder.join("a.lrc"), vec![b'a'; MAX_LYRICS as usize + 1]).unwrap();
+        assert_eq!(lyrics(&path), ["inside"]);
+        fs::remove_dir_all(&folder).unwrap();
+        assert!(lyrics(&path).is_empty());
+    }
+
+    #[test]
+    fn reads_texts_in_common_encodings() {
+        let wide = |of: fn(u16) -> [u8; 2]| "\u{feff}Да".encode_utf16().flat_map(of).collect::<Vec<_>>();
+        for bytes in ["\u{feff}Да".into(), wide(u16::to_le_bytes), wide(u16::to_be_bytes)] {
+            assert_eq!(decode(bytes).unwrap().trim_start_matches('\u{feff}'), "Да");
+        }
+        assert_eq!(decode(vec![0xff, 0xfe, 0x00, 0xd8]), None);
+        // What this gives depends on the computer, but never less than letters.
+        if let Some(text) = decode(vec![b'a', 0xc4, 0xe0]) {
+            assert!(text.starts_with('a') && !text.contains('\u{fffd}'));
+        }
+        assert_eq!(old_text(b""), None);
     }
 
     #[test]

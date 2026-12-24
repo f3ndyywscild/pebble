@@ -5,6 +5,8 @@ export global Theme {
     out property <color> background: root.light ? #dcdae2 : #1f1d26;
     out property <color> text: root.light ? #17151c : #ffffff;
     out property <color> muted: root.light ? #17151cc7 : #ffffffbf;
+    // For large text only: it stands out less than smaller text may.
+    out property <color> dim: root.light ? #17151c99 : #ffffff8c;
     out property <color> hover: root.light ? #17151c0d : #ffffff12;
     out property <color> selected: root.light ? #17151c14 : #ffffff1f;
     out property <color> track: root.light ? #17151c33 : #ffffff38;
