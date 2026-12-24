@@ -1,5 +1,6 @@
 //! Downloads Spotify Soloist and keeps it running while Pebble is open.
 
+use crate::outputs::Choice;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Cursor, ErrorKind, Read, Write};
 use std::os::windows::io::AsRawHandle;
@@ -7,7 +8,7 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use win32job::Job;
 
@@ -40,15 +41,17 @@ pub struct Engine {
     setup: Mutex<()>,
     child: Mutex<Option<Child>>,
     stopped_for_setup: AtomicBool,
+    output: Arc<Choice>,
 }
 
 impl Engine {
-    pub fn new(root: &Path) -> Self {
+    pub fn new(root: &Path, output: Arc<Choice>) -> Self {
         Engine {
             folder: root.join("soloist"),
             setup: Mutex::default(),
             child: Mutex::default(),
             stopped_for_setup: AtomicBool::new(false),
+            output,
         }
     }
 
@@ -97,6 +100,13 @@ impl Engine {
                 Err(_) => std::thread::sleep(Duration::from_millis(100)),
             }
         }
+    }
+
+    /// Lets a running Soloist start again, which is how it learns of a new
+    /// sound output.
+    pub fn restart(&self) {
+        let _setup = self.setup.lock().unwrap();
+        self.stop();
     }
 
     fn stop(&self) {
@@ -225,6 +235,7 @@ impl Engine {
             .arg(self.data_dir())
             .arg("--cache-dir")
             .arg(self.folder.join("cache"))
+            .args(self.output.device().map(|(id, _)| ["--audio-device".to_owned(), id]).into_iter().flatten())
             // Until pairing worked, the full log is needed to notice a bad key.
             .args((!self.is_paired()).then_some("--verbose"))
             .stdin(Stdio::null())
@@ -321,7 +332,7 @@ mod tests {
     #[ignore]
     fn installs_the_real_soloist() {
         let root = std::env::temp_dir().join(format!("pebble-install-{}", std::process::id()));
-        let engine = Engine::new(&root);
+        let engine = Engine::new(&root, Arc::new(Choice::load(root.join("output"))));
         let result = engine.install();
         let installed = engine.exe().is_file();
         let ready = engine.is_ready();
@@ -333,7 +344,7 @@ mod tests {
     #[test]
     fn forgetting_deletes_the_key_and_the_sign_in() {
         let root = std::env::temp_dir().join(format!("pebble-forget-{}", std::process::id()));
-        let engine = Engine::new(&root);
+        let engine = Engine::new(&root, Arc::new(Choice::load(root.join("output"))));
         assert_eq!(engine.forget(), Ok(()), "nothing to delete is fine");
         fs::create_dir_all(engine.data_dir()).unwrap();
         for file in ["soloist.exe", "key-saved", "paired", "data/session"] {

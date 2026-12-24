@@ -10,6 +10,7 @@ servers of ours, no tracking: Pebble only talks to Spotify.
 (The songs, playlists and covers in the pictures are made up.)
 
 - Liked songs, playlists and search
+- On Windows a choice of speakers or headphones (the button beside the volume)
 - On Windows also your own music files, in a section of their own (see below)
 - A window drawn without a browser engine, with a light and a dark theme
 - Stays in the Windows tray, or in the background of your phone, while music plays
@@ -94,7 +95,7 @@ What it keeps, only on your device:
 |---|---|---|
 | Your sign-in (a refresh token) | Windows Credential Manager, entry "Pebble" | encrypted with a key from the Android Keystore |
 | Client ID and theme | `.pebble` in your user folder | the app's private storage |
-| Where your music files are | `.pebble` in your user folder | – |
+| Where your music files are, chosen sound output | `.pebble` in your user folder | – |
 | Soloist, its key, its own sign-in and downloaded songs | `.pebble\soloist` in your user folder | – |
 
 Your music files are only read, never changed or sent anywhere. Files that are

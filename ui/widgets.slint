@@ -361,3 +361,46 @@ export component Row inherits Rectangle {
         clicked => { root.chosen(); }
     }
 }
+
+// One of several things to choose from in a menu.
+export component Option inherits Rectangle {
+    in property <string> title;
+    in property <bool> chosen;
+    callback clicked();
+
+    accessible-role: radio-button;
+    accessible-label: root.title;
+    accessible-checked: root.chosen;
+    accessible-action-default => { root.clicked(); }
+
+    border-radius: 10px;
+    background: touch.has-hover ? Theme.selected : transparent;
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 12px;
+        spacing: 10px;
+        Text {
+            width: 16px;
+            text: root.chosen ? "\u{e73e}" : "";
+            font-family: Theme.icons;
+            font-size: 13px;
+            color: Theme.text;
+            vertical-alignment: center;
+        }
+        Text {
+            horizontal-stretch: 1;
+            text: root.title;
+            font-size: 14px;
+            font-weight: root.chosen ? 600 : 400;
+            color: Theme.text;
+            overflow: elide;
+            vertical-alignment: center;
+        }
+    }
+
+    touch := TouchArea {
+        mouse-cursor: MouseCursor.pointer;
+        clicked => { root.clicked(); }
+    }
+}

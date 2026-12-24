@@ -3,6 +3,7 @@
 
 use crate::api::Track;
 use crate::files::{self, careful};
+use crate::outputs::Choice;
 use crate::soloist::{now_ms, Command, Repeat, State};
 use rodio::source::SeekError;
 use rodio::{
@@ -31,6 +32,8 @@ pub enum Order {
         volume: u8,
     },
     Do(Command),
+    /// The user chose another sound output.
+    Reopen,
     /// Forgets the queue.
     Stop,
 }
@@ -109,6 +112,7 @@ struct Output {
 }
 
 struct Jukebox<S, P> {
+    choice: Arc<Choice>,
     queue: Queue,
     output: Option<Output>,
     /// Where to go on after a pause.
@@ -121,8 +125,9 @@ struct Jukebox<S, P> {
 }
 
 /// Runs until the sender is gone.
-pub fn run(orders: Receiver<Order>, on_state: impl Fn(State), on_problem: impl Fn(String)) {
+pub fn run(orders: Receiver<Order>, choice: Arc<Choice>, on_state: impl Fn(State), on_problem: impl Fn(String)) {
     let mut jukebox = Jukebox {
+        choice,
         queue: Queue::default(),
         output: None,
         paused_at: Duration::ZERO,
@@ -159,6 +164,11 @@ impl<S: Fn(State), P: Fn(String)> Jukebox<S, P> {
                 self.paused_at = Duration::ZERO;
             }
             Order::Do(command) => self.command(command),
+            Order::Reopen if self.output.is_some() => {
+                self.pause();
+                self.play(self.paused_at);
+            }
+            Order::Reopen => {}
         }
         self.report();
     }
@@ -273,7 +283,7 @@ impl<S: Fn(State), P: Fn(String)> Jukebox<S, P> {
 
         let (device, lost) = match self.output.take() {
             Some(output) if !output.lost.load(SeqCst) => (output.device, output.lost),
-            _ => open_device().ok_or(Trouble::Sound)?,
+            _ => open_device(&self.choice).ok_or(Trouble::Sound)?,
         };
         let player = Player::connect_new(device.mixer());
         player.set_volume(loudness(self.volume));
@@ -342,10 +352,14 @@ impl<D: Source> Source for Song<D> {
     }
 }
 
-fn open_device() -> Option<(MixerDeviceSink, Arc<AtomicBool>)> {
+fn open_device(choice: &Choice) -> Option<(MixerDeviceSink, Arc<AtomicBool>)> {
     let lost = Arc::new(AtomicBool::new(false));
     let flag = lost.clone();
-    let builder = DeviceSinkBuilder::from_default_device().ok()?;
+    let builder = match choice.device() {
+        Some((_, device)) => DeviceSinkBuilder::from_device(device),
+        None => DeviceSinkBuilder::from_default_device(),
+    }
+    .ok()?;
     let on_error = move |error: CpalError| {
         // These are only worth a crackle, the sound goes on.
         if !matches!(error.kind(), CpalErrorKind::Xrun | CpalErrorKind::RealtimeDenied | CpalErrorKind::DeviceChanged) {
@@ -443,7 +457,8 @@ mod tests {
         send.send(Order::Do(Command::Play)).unwrap();
         drop(send);
         let (states, problems) = (std::cell::RefCell::new(Vec::<State>::new()), std::cell::Cell::new(0));
-        run(orders, |s| states.borrow_mut().push(s), |_| problems.set(problems.get() + 1));
+        let choice = Arc::new(Choice::load("none".into()));
+        run(orders, choice, |s| states.borrow_mut().push(s), |_| problems.set(problems.get() + 1));
         let states = states.into_inner();
         assert_eq!(states.iter().map(|s| s.title.as_str()).collect::<Vec<_>>(), ["0", "1", "", ""]);
         assert!(states.iter().all(|s| !s.playing));

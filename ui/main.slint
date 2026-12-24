@@ -1,5 +1,5 @@
 import { ListView, Palette } from "std-widgets.slint";
-import { Bar, Cover, Field, IconButton, Row, TextButton, Theme } from "widgets.slint";
+import { Bar, Cover, Field, IconButton, Option, Row, TextButton, Theme } from "widgets.slint";
 export { Theme }
 
 // A place in the window; the radius is for its corners.
@@ -168,7 +168,21 @@ component Setup inherits Rectangle {
     }
 }
 
+// Something Windows can play sound on. Without an id, whatever Windows uses.
+export struct SoundOutput {
+    id: string,
+    name: string,
+    chosen: bool,
+}
+
 component PlayerBar inherits Rectangle {
+    in property <[SoundOutput]> outputs;
+    callback show-outputs();
+    callback choose-output(string);
+    // Counts up to open the menu of outputs.
+    in property <int> menu-opened;
+    changed menu-opened => { menu.show(); }
+
     in property <bool> ready;
     in property <string> notice;
     in property <string> track-title;
@@ -281,8 +295,47 @@ component PlayerBar inherits Rectangle {
         }
 
         HorizontalLayout {
-            width: 150px;
+            width: 188px;
             spacing: 4px;
+            VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    IconButton {
+                        icon: "\u{e7f5}";
+                        label: "Sound output";
+                        clicked => { root.show-outputs(); }
+                    }
+                    menu := PopupWindow {
+                        close-policy: close-on-click-outside;
+                        // Above the bar, in line with its right end.
+                        x: 206px - self.width;
+                        y: -self.height - 32px;
+                        width: 340px;
+                        height: min(root.outputs.length, 8) * 38px + 12px;
+                        Rectangle {
+                            border-radius: 14px;
+                            border-width: 1px;
+                            border-color: Theme.track;
+                            background: Theme.background;
+                            accessible-role: list;
+                            accessible-label: "Sound output";
+                            ListView {
+                                x: 6px;
+                                y: 6px;
+                                width: parent.width - 12px;
+                                height: parent.height - 12px;
+                                for output in root.outputs: Option {
+                                    height: 38px;
+                                    title: output.name;
+                                    chosen: output.chosen;
+                                    // In this order: closing ends this row, and its name with it.
+                                    clicked => { root.choose-output(output.id); menu.close(); }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             VerticalLayout {
                 alignment: center;
                 IconButton {
@@ -435,6 +488,10 @@ export component MainWindow inherits Window {
     callback seek(float);
     callback change-volume(float);
     callback toggle-mute();
+    in property <[SoundOutput]> outputs;
+    callback show-outputs();
+    callback choose-output(string);
+    in-out property <int> menu-opened;
     callback tick();
 
     title: root.playing && root.track-title != "" ? root.track-title + " - Pebble" : "Pebble";
@@ -651,6 +708,10 @@ export component MainWindow inherits Window {
                 }
             }
             PlayerBar {
+                menu-opened: root.menu-opened;
+                outputs: root.outputs;
+                show-outputs => { root.show-outputs(); }
+                choose-output(id) => { root.choose-output(id); }
                 height: root.bar-height;
                 ready: root.ready;
                 notice: root.notice;

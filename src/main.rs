@@ -8,12 +8,14 @@ mod files;
 mod glass;
 mod instance;
 mod jukebox;
+mod outputs;
 mod soloist;
 
 use api::{Api, ApiError, Start, Track};
 use covers::{Cache, Cover, Loader};
 use engine::{Engine, Notice, DEVICE_NAME};
 use jukebox::Order;
+use outputs::Choice;
 use slint::winit_030::{winit, WinitWindowAccessor};
 use slint::{CloseRequestResponse, ComponentHandle, Image, Model, ModelRc, SharedString, VecModel, Weak};
 use soloist::{now_ms, Command, Repeat, State};
@@ -40,6 +42,8 @@ const BLEND_TIME: Duration = Duration::from_millis(600);
 /// How many songs are handed over when there is no playlist to play from.
 const MAX_LOOSE_SONGS: usize = 100;
 const ACTIVATE_LIMIT: Duration = Duration::from_secs(4);
+/// How long Soloist gets to come back with another sound output.
+const RESTART_LIMIT: Duration = Duration::from_secs(20);
 /// How long one player gets to fall silent before the other one starts.
 const SILENCE_LIMIT: Duration = Duration::from_secs(4);
 
@@ -70,6 +74,7 @@ fn main() -> Result<(), slint::PlatformError> {
     let (commands, queue) = channel();
     let (orders, order_queue) = channel();
     let (current_covers, cover_queue) = channel();
+    let output = Arc::new(Choice::load(root.join("sound_output.txt")));
     let app = App {
         window: window.as_weak(),
         tray: tray.as_weak(),
@@ -84,7 +89,7 @@ fn main() -> Result<(), slint::PlatformError> {
         }),
         last_list: Arc::default(),
         api: Arc::new(Api::new(root.clone())),
-        engine: Arc::new(Engine::new(&root)),
+        engine: Arc::new(Engine::new(&root, output.clone())),
         state: Arc::default(),
         commands,
         queue: Arc::new(Mutex::new(Some(queue))),
@@ -99,6 +104,8 @@ fn main() -> Result<(), slint::PlatformError> {
         files_on: Arc::default(),
         current_covers,
         shown_cover: Arc::default(),
+        output,
+        output_change: Arc::default(),
     };
     app.background(move |app| load_current_cover(cover_queue, &app));
     app.start_jukebox(order_queue);
@@ -170,6 +177,10 @@ struct App {
     files_on: Arc<Mutex<bool>>,
     current_covers: Sender<String>,
     shown_cover: Arc<Mutex<String>>,
+    /// Where both players are heard.
+    output: Arc<Choice>,
+    /// Held while the players move to another output.
+    output_change: Arc<Mutex<()>>,
 }
 
 impl App {
@@ -364,7 +375,7 @@ impl App {
                 *app.file_state.lock().unwrap() = new;
                 app.refresh();
             };
-            jukebox::run(queue, on_state, |problem| app.message(problem));
+            jukebox::run(queue, app.output.clone(), on_state, |problem| app.message(problem));
         });
     }
 
@@ -735,7 +746,89 @@ impl App {
         Ok(())
     }
 
+    /// Asks Windows what is connected, then opens the menu.
+    fn show_outputs(&self) {
+        self.background(|app| {
+            let found = outputs::list();
+            let chosen = app.output.get();
+            let missing = chosen.clone().filter(|id| found.iter().all(|o| o.id != *id));
+            let entry = |id: Option<String>, name: String| SoundOutput {
+                chosen: id == chosen,
+                id: id.unwrap_or_default().into(),
+                name: name.into(),
+            };
+            let mut entries = vec![entry(None, "Same as Windows".into())];
+            entries.extend(found.into_iter().map(|o| entry(Some(o.id), o.name)));
+            // Until it is back, sound goes where Windows sends it.
+            entries.extend(missing.map(|id| entry(Some(id), "Your choice (not connected)".into())));
+            app.ui(move |w| {
+                w.set_outputs(Rc::new(VecModel::from(entries)).into());
+                w.set_menu_opened(w.get_menu_opened() + 1);
+            });
+        });
+    }
+
+    /// Moves both players to another output. Music that plays goes on there.
+    fn choose_output(&self, id: Option<String>) {
+        self.background(|app| {
+            let _change = app.output_change.lock().unwrap();
+            if app.output.get() == id {
+                return;
+            }
+            if let Err(e) = app.output.set(id) {
+                app.message(format!("Could not remember this sound output: {e}"));
+            }
+            let _ = app.orders.send(Order::Reopen);
+            app.restart_player();
+        });
+    }
+
+    /// Soloist takes an output only when it starts.
+    fn restart_player(&self) {
+        let ticket = self.latest_play.load(SeqCst);
+        let state = || self.state.lock().unwrap();
+        let before = state().clone();
+        if !before.connected {
+            return self.engine.restart();
+        }
+        if before.audible() {
+            // Tells Spotify where the song stopped.
+            let _ = self.commands.send(Command::Pause);
+            wait_until(SILENCE_LIMIT, || !state().audible());
+        }
+        let position = state().position_now(now_ms());
+        self.engine.restart();
+        wait_until(SILENCE_LIMIT, || !state().connected);
+        if !wait_until(RESTART_LIMIT, || state().logged_in) {
+            return self.message("Spotify's player does not come back. Restart Pebble.".into());
+        }
+        // Soloist starts with a volume of its own.
+        let _ = self.commands.send(Command::Volume(before.volume));
+        // Meanwhile the user may have started something else.
+        let unchanged = || self.latest_play.load(SeqCst) == ticket && !*self.files_on.lock().unwrap();
+        if !before.audible() || !unchanged() {
+            return;
+        }
+        self.wake_player();
+        if !unchanged() {
+            return;
+        }
+        let _ = self.commands.send(Command::Play);
+        if !wait_until(SILENCE_LIMIT, || state().audible()) {
+            return self.message("The sound output changed. Start a song to go on.".into());
+        }
+        let now = state().clone();
+        if now.uri == before.uri && now.position_now(now_ms()).abs_diff(position) > 3000 {
+            let _ = self.commands.send(Command::Seek(position));
+        }
+    }
+
     fn connect_player(&self, window: &MainWindow) {
+        let app = self.clone();
+        window.on_show_outputs(move || app.show_outputs());
+        let app = self.clone();
+        window.on_choose_output(move |id| app.choose_output((!id.is_empty()).then(|| id.into())));
+
         // Builds a handler that turns the current state into a command.
         let on = |make: fn(&State) -> Command| {
             let app = self.clone();
