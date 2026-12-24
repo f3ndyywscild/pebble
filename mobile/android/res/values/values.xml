@@ -1,0 +1,10 @@
+<resources>
+    <string name="app_name">Pebble</string>
+    <color name="background">#1F1D26</color>
+    <style name="Pebble" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/background</item>
+        <item name="android:colorBackground">@color/background</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+    </style>
+</resources>

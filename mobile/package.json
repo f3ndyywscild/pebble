@@ -1,0 +1,12 @@
+{
+  "name": "pebble-phone",
+  "version": "0.5.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node dev/serve.mjs",
+    "demo": "node dev/serve.mjs --demo",
+    "test": "node --test \"test/*.test.mjs\"",
+    "apk": "node android/build.mjs"
+  }
+}

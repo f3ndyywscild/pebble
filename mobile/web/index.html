@@ -1,0 +1,116 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<title>Pebble</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+<meta name="theme-color" content="#1f1d26">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' https://sdk.scdn.co; frame-src https://sdk.scdn.co; connect-src 'self' https://api.spotify.com https://accounts.spotify.com; img-src 'self' https:; style-src 'self' 'unsafe-inline'; manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'none'">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icons/pebble.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="icons/apple-180.png">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div id="backdrop" aria-hidden="true"><canvas></canvas><canvas></canvas></div>
+
+<main id="setup" hidden>
+  <form id="sign-in">
+    <img src="icons/pebble.svg" alt="" width="72" height="72">
+    <h1>Sign in to Spotify</h1>
+    <p>Paste the Client ID of your app from the Spotify dashboard. Its redirect address must be <span id="redirect"></span></p>
+    <label class="field"><input id="client-id" placeholder="Client ID" aria-label="Client ID" autocomplete="off" autocapitalize="none" spellcheck="false" enterkeyhint="go"></label>
+    <div class="buttons">
+      <button class="text primary" id="sign-in-button">Sign in with Spotify</button>
+      <button class="text" type="button" id="dashboard">Open dashboard</button>
+    </div>
+    <p class="warning" id="setup-message" role="status"></p>
+  </form>
+</main>
+
+<div id="app" data-screen="library" hidden>
+  <header id="top">
+    <button class="icon" id="back" aria-label="Back" data-icon="back"></button>
+    <label class="field" data-icon="search">
+      <input id="search" type="search" placeholder="Search songs" aria-label="Search songs" autocomplete="off" autocapitalize="none" spellcheck="false" enterkeyhint="search">
+      <button class="icon" id="clear" type="button" aria-label="Clear" data-icon="close" hidden></button>
+    </label>
+    <button class="icon" id="theme" data-icon="sun"></button>
+  </header>
+
+  <nav id="library" class="glass" aria-label="Library">
+    <button class="row" id="liked"><span class="cover" data-icon="heart"></span><span class="words"><b>Liked songs</b></span></button>
+    <div class="list" id="playlists" role="list" aria-label="Playlists"></div>
+    <div class="nothing" id="playlists-nothing" hidden><p></p><button class="text">Try again</button></div>
+  </nav>
+
+  <section id="songs-screen" aria-label="Songs">
+    <div id="head">
+      <span class="cover" id="list-cover"></span>
+      <div class="words">
+        <h1 id="list-title"></h1>
+        <p id="list-details" role="status"></p>
+        <div class="buttons">
+          <button class="text primary" id="play-all" data-icon="play">Play</button>
+          <button class="text" id="shuffle-all" data-icon="shuffle">Shuffle</button>
+        </div>
+      </div>
+    </div>
+    <div class="list" id="songs" role="list" aria-label="Songs"></div>
+    <div class="nothing" id="songs-nothing" hidden><p></p><button class="text">Try again</button></div>
+  </section>
+
+  <footer id="bar" class="glass" aria-label="Player">
+    <button id="open-sheet" aria-label="Open the player">
+      <span class="cover" data-cover></span>
+      <span class="words"><b data-title></b><small data-artist></small></span>
+    </button>
+    <button class="icon wide" data-do="previous" data-icon="previous" aria-label="Previous"></button>
+    <button class="icon" data-do="toggle" data-icon="play" aria-label="Play"></button>
+    <button class="icon" data-do="next" data-icon="next" aria-label="Next"></button>
+    <i id="line"></i>
+  </footer>
+</div>
+
+<div id="sheet" role="dialog" aria-modal="true" aria-label="Player" hidden>
+  <canvas aria-hidden="true"></canvas>
+  <div id="sheet-top">
+    <button class="icon" id="close-sheet" data-icon="down" aria-label="Close the player"></button>
+    <button class="icon" id="open-song" data-icon="open" aria-label="Open this song in Spotify"></button>
+  </div>
+  <div id="art"><span class="cover" data-cover></span></div>
+  <div id="controls">
+    <div class="words"><h1 data-title></h1><p data-artist></p></div>
+    <div id="seek-row">
+      <input type="range" id="seek" min="0" max="1000" value="0" aria-label="Position">
+      <span id="elapsed">0:00</span><span id="total">0:00</span>
+    </div>
+    <div id="main-buttons">
+      <button class="icon" id="shuffle" data-icon="shuffle" aria-label="Shuffle"></button>
+      <button class="icon" data-do="previous" data-icon="previous" aria-label="Previous"></button>
+      <button class="icon primary" data-do="toggle" data-icon="play" aria-label="Play"></button>
+      <button class="icon" data-do="next" data-icon="next" aria-label="Next"></button>
+      <button class="icon" id="repeat" data-icon="repeat" aria-label="Repeat"></button>
+    </div>
+    <div id="volume-row">
+      <button class="icon" id="mute" data-icon="volume" aria-label="Mute"></button>
+      <input type="range" id="volume" min="0" max="100" value="100" aria-label="Volume">
+    </div>
+    <button class="text" id="open-devices" data-icon="phone"><span id="device-name">This phone</span></button>
+  </div>
+</div>
+
+<div id="devices" role="dialog" aria-modal="true" aria-label="Play on" hidden>
+  <div class="panel glass">
+    <h2>Play on</h2>
+    <div id="device-list"></div>
+    <p>To see another device, open Spotify on it.</p>
+    <div class="buttons"><button class="text" id="open-spotify">Open Spotify</button><button class="text" id="close-devices">Close</button></div>
+  </div>
+</div>
+
+<div id="message" role="status" hidden></div>
+<script type="module" src="js/main.js"></script>
+</body>
+</html>
