@@ -798,6 +798,7 @@ export component MainWindow inherits Window {
     in property <string> lyrics-note;
     in property <bool> lyrics-failed;
     callback lyrics-tick();
+    callback minimize();
     callback choose-line(int);
     callback look-again();
 
@@ -1389,7 +1390,7 @@ export component MainWindow inherits Window {
         title: root.playing && root.track-title != "" ? root.track-title + " - " + root.artist : "Pebble";
         maximized: root.maximized;
         close => { root.close(); }
-        minimize => { root.minimized = true; }
+        minimize => { root.minimize(); }
         maximize => { root.maximized = !root.maximized; }
     }
 

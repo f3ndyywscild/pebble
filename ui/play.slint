@@ -134,6 +134,5 @@ export component PlayButton inherits Rectangle {
         pointer-event(event) => {
             if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) { root.clicked(); }
         }
-        Tooltip { text: root.playing ? @markdown("Pause") : @markdown("Play"); }
     }
 }

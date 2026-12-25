@@ -34,6 +34,8 @@ const PARALLEL: usize = 2;
 const PAGE_PAUSE: Duration = Duration::from_millis(200);
 /// How long a saved list is trusted before Spotify is asked what changed.
 const LIST_FRESH: Duration = Duration::from_secs(2 * 60);
+/// How long the saved list of liked songs is good enough for the heart.
+const LIKED_FRESH: Duration = Duration::from_secs(60 * 60);
 const ARTIST_FRESH: Duration = Duration::from_secs(24 * 3600);
 /// So many songs in a row prove that a saved list goes on as before.
 const PROOF: usize = 10;
@@ -834,7 +836,14 @@ impl Api {
         parse_track(&self.call(&format!("{API}tracks/{id}"), &[], None)?, 0).ok_or(ApiError::NotFound)
     }
 
+    /// Whether a song or an album is in the user's library. Spotify only gets asked
+    /// if the saved list of liked songs cannot tell.
     pub fn is_liked(&self, uri: &str) -> Result<bool, ApiError> {
+        if uri.starts_with("spotify:track:") && self.is_fresh("liked", LIKED_FRESH) {
+            if let Some(list) = self.store.read("liked").filter(Saved::complete) {
+                return Ok(list.rows.iter().filter_map(Item::song).any(|t| t.uri == uri));
+            }
+        }
         Ok(self.call(&format!("{API}me/library/contains"), &[("uris", uri)], None)?[0] == true)
     }
 

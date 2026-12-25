@@ -1571,13 +1571,14 @@ impl App {
         });
     }
 
-    fn set_sleep(&self, sleep: Sleep) {
+    fn set_sleep(&self, mut sleep: Sleep) {
         self.chime(if sleep == Sleep::Never { Sound::Off } else { Sound::On });
         *self.sleep.lock().unwrap() = sleep.clone();
         self.show_sleep();
         if sleep == Sleep::Never {
             return;
         }
+        let mut before = self.current();
         self.background(move |app| loop {
             std::thread::sleep(SLEEP_LOOK);
             if *app.sleep.lock().unwrap() != sleep {
@@ -1590,9 +1591,21 @@ impl App {
                 Sleep::At(at) => now >= *at,
                 Sleep::After(song) => {
                     let left = state.duration_ms.saturating_sub(state.position_now(now));
-                    state.uri != *song || (state.playing && left <= SLEEP_LOOK.as_millis() as u64 * 2)
+                    let ends = state.uri == *song && state.playing && left <= SLEEP_LOOK.as_millis() as u64 * 2;
+                    ends || (before.uri == *song && jar::finished(&before, &state, now))
                 }
             };
+            // The user went on to another song: then it is about that one.
+            if !is_time && matches!(&sleep, Sleep::After(song) if *song != state.uri) && !state.uri.is_empty() {
+                let next = Sleep::After(state.uri.clone());
+                let mut current = app.sleep.lock().unwrap();
+                if *current != sleep {
+                    return;
+                }
+                *current = next.clone();
+                sleep = next;
+            }
+            before = state.clone();
             if is_time {
                 *app.sleep.lock().unwrap() = Sleep::Never;
                 app.show_sleep();
@@ -2112,6 +2125,10 @@ impl App {
             app.command(Command::Volume((fraction * 100.0).round() as u8));
             app.window.unwrap().set_volume(fraction);
         });
+
+        // Slint forgets its own `minimized` while something in the window moves.
+        let weak = self.window.clone();
+        window.on_minimize(move || with_system_window(&weak.unwrap(), |w| w.set_minimized(true)));
 
         let weak = self.window.clone();
         let before_mute = Cell::new(0.5);
