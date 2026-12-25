@@ -59,9 +59,9 @@ pub fn run(
             (Ok(Order::Stop), _) => followed = None,
             (Ok(Order::Look), _) => look_at = Instant::now() + SOON,
             (Ok(Order::Do(command)), Some((device, state))) => {
-                match api.control(command, &device.id) {
+                match api.control(&command, &device.id) {
                     Ok(()) => {
-                        expect(state, command);
+                        expect(state, &command);
                         on_state(state.clone());
                     }
                     // It already plays or is already paused.
@@ -87,7 +87,7 @@ pub fn run(
                     Ok(None) if since.elapsed() < SETTLE => {}
                     // The device was switched off.
                     Ok(None) => {
-                        expect(state, Command::Pause);
+                        expect(state, &Command::Pause);
                         on_state(state.clone());
                     }
                     Err(e @ ApiError::SignedOut) => {
@@ -115,13 +115,13 @@ fn pause(state: &State) -> Duration {
 }
 
 /// What the state will be once the command is carried out.
-fn expect(state: &mut State, command: Command) {
+fn expect(state: &mut State, command: &Command) {
     let now = now_ms();
-    match command {
+    match *command {
         Command::Play | Command::Pause => {
             state.position_ms = state.position_now(now);
             state.position_at_ms = now;
-            state.playing = command == Command::Play;
+            state.playing = *command == Command::Play;
             state.speed = if state.playing { 1.0 } else { 0.0 };
         }
         Command::Seek(ms) => {
@@ -131,7 +131,7 @@ fn expect(state: &mut State, command: Command) {
         Command::Volume(volume) => state.volume = volume,
         Command::Shuffle(on) => state.shuffle = on,
         Command::Repeat(repeat) => state.repeat = repeat,
-        Command::Activate | Command::Next | Command::Previous => {}
+        Command::Activate | Command::Next | Command::Previous | Command::Enqueue(_) | Command::ListQueue => {}
     }
 }
 
@@ -152,13 +152,13 @@ mod tests {
     #[test]
     fn expects_what_a_command_does() {
         let mut state = State { duration_ms: 100_000, position_at_ms: now_ms(), ..State::default() };
-        expect(&mut state, Command::Seek(5000));
-        expect(&mut state, Command::Play);
+        expect(&mut state, &Command::Seek(5000));
+        expect(&mut state, &Command::Play);
         assert!(state.playing && state.position_now(now_ms() + 2000) >= 7000);
         assert_eq!(pause(&state), WHILE_PLAYING);
-        expect(&mut state, Command::Seek(97_000));
+        expect(&mut state, &Command::Seek(97_000));
         assert!(pause(&state) < WHILE_PLAYING);
-        expect(&mut state, Command::Pause);
+        expect(&mut state, &Command::Pause);
         assert!(!state.playing && state.position_now(now_ms() + 2000) < 99_500);
         assert_eq!(pause(&state), WHILE_PAUSED);
     }

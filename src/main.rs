@@ -12,9 +12,10 @@ mod instance;
 mod jukebox;
 mod light;
 mod lyrics;
-mod orb;
+mod media;
 mod outputs;
 mod remote;
+mod sign;
 mod soloist;
 mod store;
 
@@ -26,6 +27,7 @@ use hopes::{Hope, Hopes};
 use image::DynamicImage;
 use jukebox::Order;
 use lyrics::{Found, Lyrics, Problem};
+use media::Key;
 use outputs::Choice;
 use remote::Device;
 use slint::winit_030::{winit, WinitWindowAccessor};
@@ -33,7 +35,7 @@ use slint::{
     CloseRequestResponse, Color, ComponentHandle, Image, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString,
     VecModel, Weak,
 };
-use soloist::{now_ms, Command, Repeat, State};
+use soloist::{now_ms, Command, Repeat, State, Upcoming};
 use std::cell::{Cell, RefCell};
 use std::ops::Range;
 use std::path::PathBuf;
@@ -70,6 +72,17 @@ const DEVICES_LIMIT: Duration = Duration::from_millis(1500);
 const RESTART_LIMIT: Duration = Duration::from_secs(20);
 /// How long one player gets to fall silent before the other one starts.
 const SILENCE_LIMIT: Duration = Duration::from_secs(4);
+/// A song has to stay for so long before Pebble asks whether the user likes it.
+const HEART_DELAY: Duration = Duration::from_millis(900);
+/// Soloist's own news about the queue are cut off here.
+const QUEUE_NEWS: usize = 10;
+/// Every step is a request then.
+const MAX_REMOTE_JUMP: usize = 8;
+/// The times of the sleep timer in minutes.
+const SLEEP_TIMES: [u64; 4] = [15, 30, 45, 60];
+const SLEEP_LOOK: Duration = Duration::from_millis(200);
+const FADE_STEPS: u32 = 16;
+const FADE_STEP: Duration = Duration::from_millis(350);
 /// A song from Spotify that is heard within this time was started by Pebble, in
 /// milliseconds.
 const LATE_START: u64 = 8000;
@@ -150,6 +163,10 @@ fn main() -> Result<(), slint::PlatformError> {
     let sounds_file = root.join("button_sounds.txt");
     let sounds = Arc::new(AtomicBool::new(!std::fs::read_to_string(&sounds_file).is_ok_and(|t| t.trim() == "off")));
     tray.set_sounds(sounds.load(SeqCst));
+    tray.on_cycle_sleep({
+        let window = window.as_weak();
+        move || window.unwrap().invoke_cycle_sleep()
+    });
     tray.on_sounds_changed({
         let (tray, sounds) = (tray.as_weak(), sounds.clone());
         move || {
@@ -200,6 +217,11 @@ fn main() -> Result<(), slint::PlatformError> {
         chimes,
         sounds,
         spotify_start: Arc::default(),
+        upcoming: Arc::default(),
+        file_upcoming: Arc::default(),
+        queue_asked: Arc::default(),
+        heart: Arc::default(),
+        sleep: Arc::default(),
     };
     {
         let choice = app.output.clone();
@@ -239,11 +261,25 @@ fn main() -> Result<(), slint::PlatformError> {
     slint::run_event_loop()
 }
 
+/// When the music shall stop by itself.
+#[derive(Clone, Debug, Default, PartialEq)]
+enum Sleep {
+    #[default]
+    Never,
+    /// In Unix ms.
+    At(u64),
+    /// With the end of this song.
+    After(String),
+}
+
 /// What a list shows.
 #[derive(Clone, PartialEq)]
 enum Source {
     Liked,
     Files,
+    Albums,
+    /// What plays next.
+    Queue,
     Playlist {
         id: String,
         title: String,
@@ -328,6 +364,14 @@ struct App {
     /// When a song was last sent to Spotify on this computer that has not been
     /// heard yet, in Unix ms.
     spotify_start: Arc<AtomicU64>,
+    /// What plays next on this computer: from Spotify, and of the user's files.
+    upcoming: Arc<Mutex<Vec<Upcoming>>>,
+    file_upcoming: Arc<Mutex<Vec<Upcoming>>>,
+    /// The next news about the queue are an answer.
+    queue_asked: Arc<AtomicBool>,
+    /// The song whose heart is shown, and whether the user likes it if known.
+    heart: Arc<Mutex<(String, Option<bool>)>>,
+    sleep: Arc<Mutex<Sleep>>,
 }
 
 impl App {
@@ -527,25 +571,42 @@ impl App {
         });
 
         let app = self.clone();
-        soloist::start(self.engine.data_dir(), queue, move |new| {
-            let old = std::mem::replace(&mut *app.state.lock().unwrap(), new.clone());
-            // Started from another device, or later than expected.
-            if new.audible() && !old.audible() {
-                let late = now_ms() < app.spotify_start.swap(0, SeqCst) + LATE_START;
-                if late && app.controls() == Controls::Files {
-                    // The user chose a file while Spotify was still starting a song.
-                    let _ = app.commands.send(Command::Pause);
-                } else {
-                    app.take_over();
+        soloist::start(
+            self.engine.data_dir(),
+            queue,
+            move |new| {
+                let old = std::mem::replace(&mut *app.state.lock().unwrap(), new.clone());
+                // Started from another device, or later than expected.
+                if new.audible() && !old.audible() {
+                    let late = now_ms() < app.spotify_start.swap(0, SeqCst) + LATE_START;
+                    if late && app.controls() == Controls::Files {
+                        // The user chose a file while Spotify was still starting a song.
+                        let _ = app.commands.send(Command::Pause);
+                    } else {
+                        app.take_over();
+                    }
                 }
-            }
-            if new.logged_in && !app.engine.is_paired() {
-                app.engine.mark_paired();
-                let page = app.current_page();
-                app.ui(move |w| w.set_page(page));
-            }
-            app.refresh();
-        });
+                if new.logged_in && !app.engine.is_paired() {
+                    app.engine.mark_paired();
+                    let page = app.current_page();
+                    app.ui(move |w| w.set_page(page));
+                }
+                app.refresh();
+            },
+            {
+                let app = self.clone();
+                move |upcoming| {
+                    // Of its own accord Soloist only tells the first songs.
+                    let cut = upcoming.len() == QUEUE_NEWS && !app.queue_asked.swap(false, SeqCst);
+                    if cut && app.queue_is_open() {
+                        app.queue_asked.store(true, SeqCst);
+                        let _ = app.commands.send(Command::ListQueue);
+                    }
+                    *app.upcoming.lock().unwrap() = upcoming;
+                    app.show_queue(&Controls::Here);
+                }
+            },
+        );
     }
 
     fn start_jukebox(&self, queue: Receiver<Order>) {
@@ -554,7 +615,13 @@ impl App {
                 *app.file_state.lock().unwrap() = new;
                 app.refresh();
             };
-            jukebox::run(queue, app.output.clone(), on_state, |problem| app.message(problem));
+            let on_upcoming = |new| {
+                let old = std::mem::replace(&mut *app.file_upcoming.lock().unwrap(), new);
+                if old != *app.file_upcoming.lock().unwrap() {
+                    app.show_queue(&Controls::Files);
+                }
+            };
+            jukebox::run(queue, app.output.clone(), on_state, on_upcoming, |problem| app.message(problem));
         });
     }
 
@@ -609,6 +676,7 @@ impl App {
             if let Some(tray) = app.tray.upgrade() {
                 show_in_tray(&tray, &state);
             }
+            app.show_in_system(&state);
             let mut shown = app.shown_cover.lock().unwrap();
             if *shown != state.cover_url {
                 shown.clone_from(&state.cover_url);
@@ -617,9 +685,36 @@ impl App {
         });
     }
 
+    /// A media key was pressed.
+    fn press(&self, key: Key) {
+        self.ui(move |w| match key {
+            Key::Play if !w.get_playing() => w.invoke_toggle_play(),
+            Key::Pause if w.get_playing() => w.invoke_toggle_play(),
+            Key::Play | Key::Pause => {}
+            Key::Next => w.invoke_next(),
+            Key::Previous => w.invoke_previous(),
+        });
+    }
+
+    /// Shows the song in the media controls of Windows, once there is one.
+    fn show_in_system(&self, state: &State) {
+        SYSTEM.with_borrow_mut(|system| {
+            if system.is_none() && !state.uri.is_empty() {
+                let app = self.clone();
+                let controls = media::Controls::new(move |key| app.press(key));
+                // Without them Pebble works as well.
+                *system = Some(controls.ok());
+            }
+            if let Some(Some(controls)) = system {
+                let _ = controls.show(state);
+            }
+        });
+    }
+
     /// Gets what the open views show of the current song.
     fn follow_song(&self, window: &MainWindow, state: &State) {
         self.follow_lyrics(window, state);
+        self.follow_heart(window, state);
         let open = window.get_now_visible() && window.get_shown();
         let url = open.then(|| state.large_cover_url.clone());
         let mut shown = self.shown_large_cover.lock().unwrap();
@@ -653,7 +748,7 @@ impl App {
 
     /// Does what the user asked for, and shows it at once.
     fn command(&self, command: Command) {
-        self.hope(Hope::Do(command));
+        self.hope(Hope::Do(command.clone()));
         self.tell(command);
     }
 
@@ -735,7 +830,7 @@ impl App {
             }
             if let Controls::Remote(device) = app.controls() {
                 // Even if it seems paused: someone may just have started it.
-                match app.api.control(Command::Pause, &device.id) {
+                match app.api.control(&Command::Pause, &device.id) {
                     Ok(()) | Err(ApiError::Forbidden(_) | ApiError::NotFound) => {}
                     Err(e) => {
                         app.give_up();
@@ -760,6 +855,51 @@ impl App {
 
         let app = self.clone();
         window.on_open_files(move || app.open_list(Source::Files));
+
+        let app = self.clone();
+        window.on_open_albums(move || app.open_list(Source::Albums));
+
+        let app = self.clone();
+        window.on_toggle_queue(move || {
+            let window = app.window.unwrap();
+            app.chime(Sound::On);
+            if window.get_list_kind() != ListKind::Queue || window.get_lyrics_open() || window.get_now_open() {
+                app.open_list(Source::Queue);
+            } else if window.get_can_go_back() {
+                app.go_back();
+            } else {
+                app.open_list(Source::Liked);
+            }
+        });
+
+        let app = self.clone();
+        window.on_toggle_heart(move || {
+            let (uri, liked) = app.heart.lock().unwrap().clone();
+            if let Some(liked) = liked.filter(|_| !uri.is_empty()) {
+                app.like(uri, !liked);
+            }
+        });
+
+        let app = self.clone();
+        window.on_cycle_sleep(move || app.cycle_sleep());
+
+        let app = self.clone();
+        window.on_toggle_album(move || {
+            let window = app.window.unwrap();
+            let (uri, save) = (String::from(window.get_list_uri()), !window.get_album_saved());
+            window.set_album_saved(save);
+            let done = if save { "Added to your albums" } else { "Removed from your albums" };
+            app.change_list(if save { Sound::Added } else { Sound::Off }, done.into(), move |app| {
+                let result = app.api.like(&uri, save);
+                let failed = result.is_err();
+                app.ui(move |w| {
+                    if failed && w.get_list_uri() == uri {
+                        w.set_album_saved(!save);
+                    }
+                });
+                result
+            });
+        });
 
         let app = self.clone();
         window.on_choose_folder(move || app.choose_folder());
@@ -857,6 +997,9 @@ impl App {
                     return app.open_artist(Person { id: song.uri, name: song.title }, String::new());
                 }
                 RowKind::Heading => return,
+            }
+            if window.get_list_kind() == ListKind::Queue {
+                return app.jump(song.position as usize, song.uri.into());
             }
             app.chime(Sound::Play);
             if window.get_list_kind() == ListKind::Files {
@@ -984,6 +1127,11 @@ impl App {
         let none = String::new;
         let ticket = match &source {
             Source::Files => return self.open_files(),
+            Source::Queue => {
+                self.begin_list(ListKind::Queue, "Queue".into(), none(), none());
+                return self.load_queue();
+            }
+            Source::Albums => self.begin_list(ListKind::Albums, "Albums".into(), none(), none()),
             Source::Liked => self.begin_list(ListKind::Liked, "Liked songs".into(), none(), none()),
             Source::Playlist { id, title, cover_url } => {
                 let uri = format!("spotify:playlist:{id}");
@@ -1008,7 +1156,8 @@ impl App {
                 app.add_songs(ticket, rows, false)
             };
             let result = match &source {
-                Source::Files => Ok(()),
+                Source::Files | Source::Queue => Ok(()),
+                Source::Albums => app.api.albums(page),
                 Source::Liked => app.api.tracks(None, songs),
                 Source::Playlist { id, .. } => app.api.tracks(Some(id), songs),
                 Source::Album { id, .. } => app.api.album(id, page),
@@ -1021,6 +1170,15 @@ impl App {
                 }),
             };
             app.end_list(ticket, result);
+            if let Source::Album { id, .. } = &source {
+                // Without an answer there is no button for it.
+                if let Ok(saved) = app.api.is_liked(&format!("spotify:album:{id}")) {
+                    app.when_open(ticket, move |w| {
+                        w.set_album_saved(saved);
+                        w.set_album_known(true);
+                    });
+                }
+            }
         });
     }
 
@@ -1085,20 +1243,51 @@ impl App {
     /// Opens the menu with the lists a song can be added to.
     fn show_shelves(&self, uri: String) {
         let window = self.window.unwrap();
-        let heading = Shelf { name: "Add to".into(), heading: true, ..Shelf::default() };
-        let liked = Shelf { name: "Liked songs".into(), ..Shelf::default() };
-        let playlists = window.get_playlists();
-        let own = playlists.iter().filter(|p| p.editable).map(|p| Shelf { id: p.id, name: p.name, ..Shelf::default() });
-        window.set_shelves(Rc::new(VecModel::from_iter([heading, liked].into_iter().chain(own))).into());
+        let shelf = |kind, name: &str| Shelf { kind, name: name.into(), ..Shelf::default() };
+        let is_file = files::path_of(&uri).is_some();
+        let mut shelves = Vec::new();
+        // Files and Spotify play apart from each other.
+        if is_file == (self.controls() == Controls::Files) && !self.current().uri.is_empty() {
+            shelves.push(shelf(ShelfKind::Queue, "Add to the queue"));
+        }
+        if !is_file {
+            let playlists = window.get_playlists();
+            let own = |p: &PlaylistEntry| p.editable;
+            if playlists.iter().any(|p| own(&p) && p.uri == window.get_list_uri()) && has_song(&window, &uri) {
+                shelves.push(shelf(ShelfKind::Remove, "Remove from this playlist"));
+            }
+            shelves.push(shelf(ShelfKind::Heading, "Add to"));
+            shelves.push(shelf(ShelfKind::Liked, "Liked songs"));
+            shelves.push(shelf(ShelfKind::Create, "New playlist"));
+            let lists = playlists.iter().filter(own);
+            shelves.extend(lists.map(|p| Shelf {
+                kind: ShelfKind::Playlist,
+                id: p.id,
+                name: p.name,
+                ..Shelf::default()
+            }));
+        }
+        if shelves.is_empty() {
+            return self.message("Play a file first, then others can follow it.".into());
+        }
+        window.set_shelves(Rc::new(VecModel::from(shelves)).into());
         window.set_shelf_song(uri.as_str().into());
         window.set_shelves_opened(window.get_shelves_opened() + 1);
+        if is_file {
+            return;
+        }
         // The mark follows as soon as Spotify answers.
         self.background(move |app| {
             if app.api.is_liked(&uri).unwrap_or(false) {
                 app.ui(move |w| {
-                    if w.get_shelf_song() == uri {
+                    let shelves = w.get_shelves();
+                    let place = shelves.iter().position(|s| s.kind == ShelfKind::Liked);
+                    if let Some(place) = place.filter(|_| w.get_shelf_song() == uri) {
                         let name = "Liked songs (click to remove)".into();
-                        w.get_shelves().set_row_data(1, Shelf { name, chosen: true, ..Shelf::default() });
+                        shelves.set_row_data(
+                            place,
+                            Shelf { kind: ShelfKind::Liked, name, chosen: true, ..Shelf::default() },
+                        );
                     }
                 });
             }
@@ -1106,22 +1295,294 @@ impl App {
     }
 
     fn choose_shelf(&self, shelf: Shelf) {
-        let uri = String::from(self.window.unwrap().get_shelf_song());
-        let (id, name, remove) = (String::from(shelf.id), String::from(shelf.name), shelf.chosen);
-        self.background(move |app| {
-            let result = if id.is_empty() { app.api.like(&uri, !remove) } else { app.api.add_to_playlist(&id, &uri) };
-            if let Err(e) = result {
-                return app.report(e);
+        let window = self.window.unwrap();
+        let uri = String::from(window.get_shelf_song());
+        match shelf.kind {
+            ShelfKind::Heading => {}
+            ShelfKind::Queue => self.enqueue(uri),
+            ShelfKind::Liked => self.like(uri, !shelf.chosen),
+            ShelfKind::Playlist => {
+                let (id, name) = (String::from(shelf.id), shelf.name);
+                self.change_list(Sound::Added, format!("Added to {name}"), move |app| {
+                    app.api.add_to_playlist(&id, &uri)?;
+                    app.show_list_again(|open| matches!(open, Source::Playlist { id: open, .. } if *open == id));
+                    Ok(())
+                });
             }
-            app.done(if remove { "Removed from Liked songs".into() } else { format!("Added to {name}") });
-            let chimes = app.clone();
-            app.ui(move |_| chimes.chime(if remove { Sound::Off } else { Sound::Added }));
-            let open = app.history.lock().unwrap().last().cloned();
-            match open {
-                Some(Source::Liked) if remove => app.ui(move |w| remove_song(&w, &uri)),
-                Some(Source::Liked) if id.is_empty() => app.show_list(),
-                Some(Source::Playlist { id: open, .. }) if open == id => app.show_list(),
-                _ => {}
+            ShelfKind::Create => {
+                // Named after its first song, as Spotify does it.
+                let title = window.get_songs().iter().find(|s| s.uri == uri).map(|s| s.title);
+                let name = String::from(title.unwrap_or_else(|| window.get_track_title()));
+                self.change_list(Sound::Added, format!("Made the playlist \"{name}\""), move |app| {
+                    app.api.create_playlist(&name, &uri)?;
+                    app.load_playlists();
+                    Ok(())
+                });
+            }
+            ShelfKind::Remove => {
+                let Some(id) = window.get_list_uri().strip_prefix("spotify:playlist:").map(str::to_owned) else {
+                    return;
+                };
+                self.change_list(Sound::Off, format!("Removed from {}", window.get_list_title()), move |app| {
+                    app.api.remove_from_playlist(&id, &uri)?;
+                    app.ui(move |w| {
+                        if w.get_list_uri().ends_with(&id) {
+                            remove_song(&w, &uri);
+                        }
+                    });
+                    Ok(())
+                });
+            }
+        }
+    }
+
+    /// Changes something of the user's at Spotify and says so.
+    fn change_list(
+        &self,
+        sound: Sound,
+        done: String,
+        change: impl FnOnce(&App) -> Result<(), ApiError> + Send + 'static,
+    ) {
+        self.background(move |app| match change(&app) {
+            Ok(()) => {
+                app.done(done);
+                let chimes = app.clone();
+                app.ui(move |_| chimes.chime(sound));
+            }
+            Err(e) => app.report(e),
+        });
+    }
+
+    fn show_list_again(&self, is_it: impl FnOnce(&Source) -> bool) {
+        let open = self.history.lock().unwrap().last().cloned();
+        if open.is_some_and(|open| is_it(&open)) {
+            self.show_list();
+        }
+    }
+
+    /// Likes a song or stops that. The heart changes at once.
+    fn like(&self, uri: String, on: bool) {
+        self.show_heart(&uri, Some(on));
+        let done = if on { "Added to Liked songs" } else { "Removed from Liked songs" };
+        self.change_list(if on { Sound::Added } else { Sound::Off }, done.into(), move |app| {
+            if let Err(e) = app.api.like(&uri, on) {
+                app.show_heart(&uri, Some(!on));
+                return Err(e);
+            }
+            if on {
+                app.show_list_again(|open| *open == Source::Liked);
+            } else if app.history.lock().unwrap().last() == Some(&Source::Liked) {
+                app.ui(move |w| remove_song(&w, &uri));
+            }
+            Ok(())
+        });
+    }
+
+    /// Shows whether the user likes this song, if it is the current one.
+    fn show_heart(&self, uri: &str, liked: Option<bool>) {
+        let mut heart = self.heart.lock().unwrap();
+        if heart.0 != uri {
+            return;
+        }
+        heart.1 = liked;
+        drop(heart);
+        self.ui(move |w| {
+            w.set_heart_known(liked.is_some());
+            w.set_liked(liked == Some(true));
+        });
+    }
+
+    /// Asks once for every song that stays whether the user likes it.
+    fn follow_heart(&self, window: &MainWindow, state: &State) {
+        let uri = if window.get_shown() && state.uri.starts_with("spotify:track:") { state.uri.as_str() } else { "" };
+        let mut heart = self.heart.lock().unwrap();
+        if heart.0 == uri {
+            return;
+        }
+        *heart = (uri.to_owned(), None);
+        drop(heart);
+        window.set_heart_known(false);
+        window.set_liked(false);
+        if uri.is_empty() {
+            return;
+        }
+        let uri = uri.to_owned();
+        self.background(move |app| {
+            std::thread::sleep(HEART_DELAY);
+            let wanted = || *app.heart.lock().unwrap() == (uri.clone(), None);
+            if wanted() {
+                let liked = app.api.is_liked(&uri);
+                if wanted() {
+                    // Without an answer there is no heart.
+                    app.show_heart(&uri, liked.ok());
+                }
+            }
+        });
+    }
+
+    fn enqueue(&self, uri: String) {
+        if files::path_of(&uri).is_some() {
+            let file = self.files.lock().unwrap().iter().find(|e| e.track.uri == uri).map(|e| e.track.clone());
+            let Some(track) = file else { return };
+            let _ = self.orders.send(Order::Enqueue(track));
+        } else {
+            self.tell(Command::Enqueue(uri));
+        }
+        self.chime(Sound::Added);
+        self.done("Added to the queue".into());
+        if matches!(self.controls(), Controls::Remote(_)) {
+            let app = self.clone();
+            // Spotify needs a moment until it tells.
+            slint::Timer::single_shot(Duration::from_secs(1), move || app.reload_queue());
+        }
+    }
+
+    fn queue_is_open(&self) -> bool {
+        self.history.lock().unwrap().last() == Some(&Source::Queue)
+    }
+
+    fn reload_queue(&self) {
+        if self.queue_is_open() {
+            self.load_queue();
+        }
+    }
+
+    /// Gets what plays next from whoever plays.
+    fn load_queue(&self) {
+        let controls = self.controls();
+        match &controls {
+            Controls::Files => self.show_queue(&controls),
+            Controls::Here => {
+                self.show_queue(&controls);
+                self.queue_asked.store(true, SeqCst);
+                let _ = self.commands.send(Command::ListQueue);
+            }
+            Controls::Remote(_) => {
+                let ticket = self.latest_list.load(SeqCst);
+                self.background(move |app| match app.api.queue() {
+                    Ok(upcoming) => app.when_open(ticket, move |w| show_upcoming(&w, upcoming)),
+                    Err(e) => app.end_list(ticket, Err(e)),
+                });
+            }
+        }
+    }
+
+    /// Shows what is known to play next on this computer, if that is open.
+    fn show_queue(&self, player: &Controls) {
+        if !self.queue_is_open() || self.controls() != *player {
+            return;
+        }
+        let known = if *player == Controls::Files { &self.file_upcoming } else { &self.upcoming };
+        let upcoming = known.lock().unwrap().clone();
+        self.when_open(self.latest_list.load(SeqCst), move |w| show_upcoming(&w, upcoming));
+    }
+
+    /// Goes on with one of the next songs, counted from 0.
+    fn jump(&self, to: usize, uri: String) {
+        self.chime(Sound::Skip);
+        let controls = self.controls();
+        if controls == Controls::Files {
+            self.hope(Hope::Start(uri));
+            let _ = self.orders.send(Order::Jump(to));
+            return;
+        }
+        // Spotify can only go on step by step.
+        if matches!(controls, Controls::Remote(_)) && to >= MAX_REMOTE_JUMP {
+            return self.message("Spotify cannot jump that far on another device.".into());
+        }
+        self.hope(Hope::Start(uri));
+        for _ in 0..=to {
+            self.tell(Command::Next);
+        }
+    }
+
+    /// Off, some times, the end of this song, and off again.
+    fn cycle_sleep(&self) {
+        let now = now_ms();
+        let left = |at: u64| at.saturating_sub(now).div_ceil(60_000);
+        let set = self.sleep.lock().unwrap().clone();
+        let next = match set {
+            Sleep::Never => SLEEP_TIMES.first().copied(),
+            Sleep::At(at) => SLEEP_TIMES.into_iter().find(|minutes| *minutes > left(at)),
+            Sleep::After(_) => return self.set_sleep(Sleep::Never),
+        };
+        let song = self.current().uri;
+        self.set_sleep(match next {
+            Some(minutes) => Sleep::At(now + minutes * 60_000),
+            None if song.is_empty() => Sleep::Never,
+            None => Sleep::After(song),
+        });
+    }
+
+    fn set_sleep(&self, sleep: Sleep) {
+        self.chime(if sleep == Sleep::Never { Sound::Off } else { Sound::On });
+        *self.sleep.lock().unwrap() = sleep.clone();
+        self.show_sleep();
+        if sleep == Sleep::Never {
+            return;
+        }
+        self.background(move |app| loop {
+            std::thread::sleep(SLEEP_LOOK);
+            if *app.sleep.lock().unwrap() != sleep {
+                return;
+            }
+            let state = app.current();
+            let now = now_ms();
+            let is_time = match &sleep {
+                Sleep::Never => return,
+                Sleep::At(at) => now >= *at,
+                Sleep::After(song) => {
+                    let left = state.duration_ms.saturating_sub(state.position_now(now));
+                    state.uri != *song || (state.playing && left <= SLEEP_LOOK.as_millis() as u64 * 2)
+                }
+            };
+            if is_time {
+                *app.sleep.lock().unwrap() = Sleep::Never;
+                if matches!(sleep, Sleep::At(_)) {
+                    app.fade_out(&state);
+                }
+                app.command(Command::Pause);
+                if state.volume > 0 && !matches!(app.controls(), Controls::Remote(_)) {
+                    wait_until(SILENCE_LIMIT, || !app.is_heard_here());
+                    app.tell(Command::Volume(state.volume));
+                }
+                app.show_sleep();
+                return;
+            }
+            app.show_sleep();
+        });
+    }
+
+    /// Something plays through this computer.
+    fn is_heard_here(&self) -> bool {
+        self.state.lock().unwrap().audible() || self.file_state.lock().unwrap().playing
+    }
+
+    /// Takes the volume down slowly. On other devices that would take too many
+    /// requests.
+    fn fade_out(&self, state: &State) {
+        if !state.playing || matches!(self.controls(), Controls::Remote(_)) {
+            return;
+        }
+        for step in (1..FADE_STEPS).rev() {
+            self.tell(Command::Volume((state.volume as u32 * step / FADE_STEPS) as u8));
+            std::thread::sleep(FADE_STEP);
+        }
+    }
+
+    fn show_sleep(&self) {
+        let text = match &*self.sleep.lock().unwrap() {
+            Sleep::Never => String::new(),
+            Sleep::At(at) => format!("Stops in {} min", at.saturating_sub(now_ms()).div_ceil(60_000).max(1)),
+            Sleep::After(_) => "Stops after this song".into(),
+        };
+        let tray = self.tray.clone();
+        self.ui(move |w| {
+            if w.get_sleep() != text {
+                w.set_sleep(text.as_str().into());
+                if let Some(tray) = tray.upgrade() {
+                    tray.set_sleep(text.into());
+                }
             }
         });
     }
@@ -1209,6 +1670,7 @@ impl App {
             w.set_list_year(SharedString::new());
             w.set_more_found(false);
             w.set_unlisted(false);
+            w.set_album_known(false);
             w.set_loading(true);
             if w.get_page() == Page::Player {
                 w.set_message(SharedString::new());
@@ -1302,7 +1764,7 @@ impl App {
             }
             Controls::Remote(device) => {
                 if shuffle {
-                    self.api.control(Command::Shuffle(true), &device.id).map_err(|e| remote::gone(e, &device.name))?;
+                    self.api.control(&Command::Shuffle(true), &device.id).map_err(|e| remote::gone(e, &device.name))?;
                 }
                 if self.is_wanted(ticket, turn) {
                     self.api.play(&device.id, start).map_err(|e| remote::gone(e, &device.name))?;
@@ -1603,20 +2065,8 @@ impl App {
         window
             .global::<Painter>()
             .on_sing(|text, sung, bright, dim, light| light::paint(&text, sung, bright, dim, light));
-        window.global::<Painter>().on_orb(|look, size| {
-            let color = look.color;
-            Image::from_rgba8_premultiplied(orb::paint(
-                &orb::Orb {
-                    color: [color.red(), color.green(), color.blue()],
-                    paused_sign: look.paused_sign,
-                    press: look.press,
-                    lit: look.lit,
-                    light: [look.light_x, look.light_y],
-                    ring: look.ring,
-                    wait: (look.wait >= 0.0).then_some(look.wait),
-                },
-                size.clamp(0, 1000) as u32,
-            ))
+        window.global::<Painter>().on_sign(|paused, press, color, size| {
+            Image::from_rgba8_premultiplied(sign::paint(paused, press, color, size.clamp(0, 1000) as u32))
         });
 
         let app = self.clone();
@@ -1737,6 +2187,8 @@ struct Gallery {
 }
 
 thread_local! {
+    /// The media controls of Windows. `Some(None)` if it has none for Pebble.
+    static SYSTEM: RefCell<Option<Option<media::Controls>>> = const { RefCell::new(None) };
     static GALLERY: RefCell<Gallery> = RefCell::default();
 }
 
@@ -1811,8 +2263,8 @@ fn paint_backdrop(window: &MainWindow, blend: bool) {
 fn show_accents(window: &MainWindow, softly: bool) {
     let light = window.global::<Theme>().get_light();
     let accents = GALLERY.with_borrow(|g| g.backdrop.accents(light));
-    let [accent, text, glass, orb] = accents.map(|[r, g, b]| Color::from_rgb_u8(r, g, b));
-    window.invoke_tint(accent, text, glass, orb, softly);
+    let [accent, text, glass] = accents.map(|[r, g, b]| Color::from_rgb_u8(r, g, b));
+    window.invoke_tint(accent, text, glass, softly);
 }
 
 /// Puts the new cover into the large view, over the last one.
@@ -1920,6 +2372,45 @@ impl From<Item> for Song {
             }
         }
     }
+}
+
+fn has_song(window: &MainWindow, uri: &str) -> bool {
+    window.get_songs().iter().any(|s| s.uri == uri)
+}
+
+/// Shows what plays next. The list stays where it was scrolled to.
+fn show_upcoming(window: &MainWindow, upcoming: Vec<Upcoming>) {
+    let songs = window.get_songs();
+    let Some(model) = songs.as_any().downcast_ref::<VecModel<Song>>() else { return };
+    let (queued, others): (Vec<_>, Vec<_>) = upcoming.into_iter().partition(|u| u.queued);
+    let mut rows = Vec::new();
+    for (heading, songs) in [("In your queue", queued), ("Next up", others)] {
+        if !songs.is_empty() {
+            rows.push(Item::Heading(heading.into()));
+            rows.extend(songs.into_iter().map(|u| Item::Song(u.track)));
+        }
+    }
+    let first = GALLERY.with_borrow_mut(|g| std::mem::take(&mut g.outdated));
+    // Covers that are there already do not vanish.
+    let mut known: Vec<Song> = model.iter().filter(|s| s.has_cover).collect();
+    let mut row = |item: Item| {
+        let song = Song::from(item);
+        match known.iter().position(|k| k.cover_url == song.cover_url) {
+            Some(place) => Song { cover: known[place].cover.clone(), has_cover: true, ..song },
+            None => song,
+        }
+    };
+    let rows: Vec<Song> = rows.into_iter().map(&mut row).collect();
+    known.clear();
+    window.set_loading(false);
+    window.set_songs_total(rows.iter().filter(|s| s.kind == RowKind::Song).count() as i32);
+    let same = |a: &Song, b: &Song| (a.kind, &a.uri, &a.title, a.position) == (b.kind, &b.uri, &b.title, b.position);
+    if !first && model.row_count() == rows.len() && model.iter().zip(&rows).all(|(a, b)| same(&a, b)) {
+        return;
+    }
+    model.set_vec(rows);
+    GALLERY.with_borrow_mut(|g| g.songs = 0..0);
+    window.invoke_view_changed();
 }
 
 fn remove_song(window: &MainWindow, uri: &str) {
@@ -2152,7 +2643,13 @@ fn load_current_cover(queue: Receiver<String>, app: &App) {
         let cover = Cover { url, size: COVER_SIZE };
         let pixels = if cover.url.is_empty() { None } else { covers::fetch(&agent, &cover) };
         let backdrop = pixels.as_ref().map(glass::Backdrop::new).unwrap_or_default();
+        let packed = pixels.as_ref().and_then(media::pack);
         app.ui(move |window| {
+            SYSTEM.with_borrow(|system| {
+                if let Some(Some(controls)) = system {
+                    let _ = controls.show_cover(packed.as_ref());
+                }
+            });
             window.set_has_cover(pixels.is_some());
             GALLERY.with_borrow_mut(|g| g.backdrop = backdrop);
             paint_backdrop(&window, true);

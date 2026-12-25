@@ -16,8 +16,6 @@ export global Theme {
     in-out property <color> accent: #ab93ee;
     in-out property <color> accent-text: #d2c5fb;
     in-out property <color> accent-glass: #8a68e0;
-    // The play button is not see-through, so this is the same in both themes.
-    in-out property <color> orb: #8a68e0;
     // How strong the color of the glass is, and the light on its rim. The tests
     // in src/glass.rs use the same numbers.
     out property <float> glass: 0.56;
@@ -60,6 +58,8 @@ export component IconButton inherits Rectangle {
     in property <bool> active;
     in property <bool> enabled: true;
     in property <length> size: 34px;
+    // In the color of the cover.
+    in property <bool> tinted;
     callback clicked();
 
     accessible-role: button;
@@ -88,7 +88,7 @@ export component IconButton inherits Rectangle {
         text: root.icon;
         font-family: Theme.icons;
         font-size: 15px;
-        color: root.active ? Theme.accent-text : Theme.text.mix(Theme.muted, root.lit);
+        color: root.active || root.tinted ? Theme.accent-text : Theme.text.mix(Theme.muted, root.lit);
         horizontal-alignment: center;
         vertical-alignment: center;
         width: 100%;
@@ -546,7 +546,7 @@ export component Row inherits Rectangle {
                     IconButton {
                         size: 30px;
                         icon: "\u{e710}";
-                        label: "Add to a playlist or Liked songs";
+                        label: "Add to a playlist or the queue";
                         clicked => { root.add(self.absolute-position); }
                     }
                 }
@@ -567,6 +567,8 @@ export component Row inherits Rectangle {
 export component Option inherits Rectangle {
     in property <string> title;
     in property <bool> chosen;
+    // Without one, a mark shows which one is chosen.
+    in property <string> icon;
     // Text above other options, not one itself.
     in property <bool> heading;
     callback clicked();
@@ -587,7 +589,7 @@ export component Option inherits Rectangle {
         spacing: 10px;
         if !root.heading: Text {
             width: 16px;
-            text: root.chosen ? "\u{e73e}" : "";
+            text: root.icon != "" ? root.icon : root.chosen ? "\u{e73e}" : "";
             font-family: Theme.icons;
             font-size: 13px;
             color: Theme.text;

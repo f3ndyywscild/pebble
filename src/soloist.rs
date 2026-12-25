@@ -1,6 +1,6 @@
 //! Client for the local WebSocket API of Spotify Soloist.
 
-use crate::api::{self, Artist};
+use crate::api::{self, Artist, Track};
 use serde_json::{json, Value};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
@@ -14,6 +14,8 @@ const RECONNECT_DELAY: Duration = Duration::from_millis(500);
 const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(5);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(3);
+/// More of the queue is not shown.
+pub const QUEUE_LIMIT: usize = 50;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum Repeat {
@@ -46,6 +48,14 @@ pub struct State {
     pub volume: u8,
     pub shuffle: bool,
     pub repeat: Repeat,
+}
+
+/// A song that plays after the current one.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Upcoming {
+    pub track: Track,
+    /// The user put it there.
+    pub queued: bool,
 }
 
 impl State {
@@ -105,25 +115,16 @@ impl State {
         if !item.is_object() {
             return;
         }
-        self.uri = item["uri"].as_str().unwrap_or_default().to_owned();
-        let info = &item["decorations"];
-        self.title = info["identity"]["name"].as_str().unwrap_or_default().to_owned();
-        let artists: Vec<_> = info["creators"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|c| {
-                let name = c["entity"]["decorations"]["identity"]["name"].as_str()?;
-                Some(Artist::new(c["entity"]["uri"].as_str().unwrap_or_default(), name))
-            })
-            .collect();
-        self.artist = api::names(&artists);
-        self.people = api::pack(&artists);
-        self.duration_ms = info["playback"]["duration_ms"].as_u64().unwrap_or(0);
-        let covers = &info["visual_identity"]["cover"];
-        // The medium one is drawn small, so larger ones waste memory.
-        self.cover_url = pick_cover(covers, ["default", "small", "large"]);
-        self.large_cover_url = pick_cover(covers, ["large", "default", "small"]);
+        // The medium cover is drawn small, so larger ones waste memory.
+        let track = read_item(item, ["default", "small", "large"]);
+        self.uri = track.uri;
+        self.title = track.title;
+        self.artist = track.artist;
+        self.people = api::pack(&track.artists);
+        self.duration_ms = track.duration_ms;
+        self.cover_url = track.cover_url;
+        self.large_cover_url =
+            pick_cover(&item["decorations"]["visual_identity"]["cover"], ["large", "default", "small"]);
     }
 
     fn set_position(&mut self, position: &Value) {
@@ -153,6 +154,40 @@ impl State {
     }
 }
 
+/// The song of an event, with the first of these sizes of its cover there is.
+fn read_item(item: &Value, sizes: [&str; 3]) -> Track {
+    let info = &item["decorations"];
+    let artists: Vec<_> = info["creators"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|c| {
+            let name = c["entity"]["decorations"]["identity"]["name"].as_str()?;
+            Some(Artist::new(c["entity"]["uri"].as_str().unwrap_or_default(), name))
+        })
+        .collect();
+    Track {
+        title: info["identity"]["name"].as_str().unwrap_or_default().to_owned(),
+        artist: api::names(&artists),
+        artists,
+        uri: item["uri"].as_str().unwrap_or_default().to_owned(),
+        duration_ms: info["playback"]["duration_ms"].as_u64().unwrap_or(0),
+        cover_url: pick_cover(&info["visual_identity"]["cover"], sizes),
+        ..Track::default()
+    }
+}
+
+fn read_queue(event: &Value) -> Vec<Upcoming> {
+    let entries = event["upcoming"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let songs = entries.iter().take(QUEUE_LIMIT).filter(|e| e["item"].is_object()).enumerate();
+    songs
+        .map(|(position, entry)| Upcoming {
+            track: Track { position, ..read_item(&entry["item"], ["small", "default", "large"]) },
+            queued: entry["source"] == "queue",
+        })
+        .collect()
+}
+
 /// Takes the first of these sizes there is.
 fn pick_cover(covers: &Value, sizes: [&str; 3]) -> String {
     let covers = covers.as_array().map(Vec::as_slice).unwrap_or_default();
@@ -166,7 +201,7 @@ fn pick_cover(covers: &Value, sizes: [&str; 3]) -> String {
         .to_owned()
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Command {
     Activate,
     Play,
@@ -177,6 +212,10 @@ pub enum Command {
     Volume(u8),
     Shuffle(bool),
     Repeat(Repeat),
+    /// Plays this song after the current one.
+    Enqueue(String),
+    /// Asks what plays next.
+    ListQueue,
 }
 
 impl Command {
@@ -185,6 +224,8 @@ impl Command {
         let toggle = |name: &str, on: bool| json!({"type": "command", "command": name, "enabled": on});
         match self {
             Command::Activate => simple("activate"),
+            Command::Enqueue(uri) => vec![json!({"type": "command", "command": "add_to_queue", "uri": uri})],
+            Command::ListQueue => vec![json!({"type": "command", "command": "get_queue", "limit": QUEUE_LIMIT})],
             Command::Play => simple("play"),
             Command::Pause => simple("pause"),
             Command::Next => simple("skip_next"),
@@ -210,7 +251,12 @@ type Writer = Arc<Mutex<Option<WebSocket<TcpStream>>>>;
 
 /// Runs the connection on background threads and reports every new state.
 /// `data_dir` is where Soloist publishes its address.
-pub fn start(data_dir: PathBuf, commands: Receiver<Command>, on_state: impl Fn(State) + Send + 'static) {
+pub fn start(
+    data_dir: PathBuf,
+    commands: Receiver<Command>,
+    on_state: impl Fn(State) + Send + 'static,
+    on_queue: impl Fn(Vec<Upcoming>) + Send + 'static,
+) {
     let writer: Writer = Arc::default();
 
     let command_writer = writer.clone();
@@ -246,6 +292,10 @@ pub fn start(data_dir: PathBuf, commands: Receiver<Command>, on_state: impl Fn(S
             while let Ok(message) = socket.read() {
                 let Message::Text(text) = message else { continue };
                 let Ok(event) = serde_json::from_str::<Value>(&text) else { continue };
+                if event["type"] == "queue_changed" {
+                    on_queue(read_queue(&event));
+                    continue;
+                }
                 let before = state.clone();
                 state.apply(&event);
                 if state != before {
@@ -320,6 +370,17 @@ mod tests {
     }
 
     #[test]
+    fn reads_the_queue() {
+        let entry = |uri: &str, source: &str| json!({"uid": uri, "source": source, "item": {"uri": uri, "decorations": {"identity": {"name": uri}}}});
+        let event = json!({"type": "queue_changed", "previous": [entry("p", "context")],
+            "upcoming": [entry("a", "queue"), entry("b", "context"), {"uid": "x"}, entry("c", "autoplay")]});
+        let queue = read_queue(&event);
+        let seen: Vec<_> = queue.iter().map(|u| (u.track.title.as_str(), u.track.position, u.queued)).collect();
+        assert_eq!(seen, [("a", 0, true), ("b", 1, false), ("c", 2, false)]);
+        assert!(read_queue(&json!({})).is_empty());
+    }
+
+    #[test]
     fn position_advances_and_stops_at_the_end() {
         let mut state = State::default();
         state.apply(&snapshot());
@@ -362,9 +423,8 @@ mod tests {
 
         let (commands, queue) = channel();
         let (states, seen) = channel();
-        start(data.clone(), queue, move |state| {
-            let _ = states.send(state);
-        });
+        let on_state = move |state| _ = states.send(state);
+        start(data.clone(), queue, on_state, |_| {});
         let wait_for = |check: fn(&State) -> bool| {
             while !check(&seen.recv_timeout(LIMIT).expect("expected state never arrived")) {}
         };

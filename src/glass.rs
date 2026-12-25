@@ -59,9 +59,6 @@ type Color = [f32; 3];
 /// The main color while there is no cover: the purple of the icon.
 const NO_COVER: Color = [0.72, 0.58, 1.0];
 
-/// How much light the ball of the play button gives off: with a color, without.
-const ORB: (f32, f32) = (0.20, 0.13);
-
 /// How much light a color value gives off, both from 0 to 1.
 fn linear(c: f32) -> f32 {
     if c <= 0.04045 {
@@ -142,11 +139,10 @@ impl Backdrop {
         sum.map(|total| total / high)
     }
 
-    /// The color of the cover for bars, a stronger one for text, a deeper one for
-    /// glass with text on it, and one for the play button. Each is as bright as
-    /// it takes to be readable on every background of the theme, which the tests
-    /// check.
-    pub fn accents(&self, light: bool) -> [[u8; 3]; 4] {
+    /// The color of the cover for bars, a stronger one for text, and a deeper one
+    /// for glass with text on it. Each is as bright as it takes to be readable on
+    /// every background of the theme, which the tests check.
+    pub fn accents(&self, light: bool) -> [[u8; 3]; 3] {
         let main = if self.cover.is_empty() { NO_COVER } else { self.main_color() };
         let low = main.iter().copied().fold(1.0, f32::min);
         // Covers without a color get white or black, not a dull gray.
@@ -154,9 +150,9 @@ impl Backdrop {
         let color = main.map(|c| linear((1.0 - (1.0 - c) * 1.35).max(0.0)));
         let own = luminance(color);
         let goals = if light {
-            [(0.07, 0.012), (0.030, 0.012), (0.27, 0.40), ORB]
+            [(0.07, 0.012), (0.030, 0.012), (0.27, 0.40)]
         } else {
-            [(0.45, 0.86), (0.69, 1.0), (0.25, 0.19), ORB]
+            [(0.45, 0.86), (0.69, 1.0), (0.25, 0.19)]
         };
         goals.map(|(goal, gray)| {
             let goal = gray + (goal - gray) * colorful;
@@ -464,14 +460,7 @@ mod tests {
         backdrops.push(Backdrop::default());
         for (is_light, color, muted, dim, selected) in [dark, light] {
             for (n, backdrop) in backdrops.iter().enumerate() {
-                let accents = backdrop.accents(is_light);
-                for around in
-                    [0.0, 1.0].into_iter().flat_map(|sign| crate::orb::tests::around_the_sign(accents[3], sign))
-                {
-                    let contrast = contrast([255.0; 3], around);
-                    assert!(contrast >= 3.0, "cover {n}: the sign on {around:?} gives {contrast}");
-                }
-                let accents = accents.map(|a| a.map(f32::from));
+                let accents = backdrop.accents(is_light).map(|a| a.map(f32::from));
                 let picture = paint(backdrop, is_light, 240, 160, 1.0, &[PANE]);
                 for (i, p) in picture.as_slice().iter().enumerate() {
                     let (x, y) = ((i % 240) as f32 + 0.5, (i / 240) as f32 + 0.5);

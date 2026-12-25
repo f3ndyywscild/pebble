@@ -1,27 +1,15 @@
 import { Theme } from "widgets.slint";
 
-// What the play button looks like right now, see Orb in src/orb.rs.
-export struct OrbLook {
-    color: color,
-    paused-sign: float,
-    press: float,
-    lit: float,
-    light-x: float,
-    light-y: float,
-    ring: float,
-    // Below 0 while nothing is waited for.
-    wait: float,
-}
-
 export global Painter {
-    // The button, painted for this many pixels each way.
-    pure callback orb(OrbLook, int) -> image;
+    // The sign of the play button: how far it is from playing to paused, how far
+    // it is pressed, its color, and how many pixels it has each way.
+    pure callback sign(float, float, color, int) -> image;
     // A line of lyrics of which so many letters have been sung: in the first
     // color after that, in the second before, and in the third in between.
     pure callback sing(string, float, color, color, color) -> styled-text;
 }
 
-// A ball of glass that glows in the color of the cover.
+// Only its sign, which melts from playing to paused.
 export component PlayButton inherits Rectangle {
     in property <bool> playing;
     // The player takes a while to answer.
@@ -33,7 +21,7 @@ export component PlayButton inherits Rectangle {
     accessible-role: button;
     accessible-label: root.playing ? "Pause" : "Play";
     accessible-enabled: root.enabled;
-    accessible-action-default => { if (root.enabled) { root.act(); } }
+    accessible-action-default => { if (root.enabled) { root.clicked(); } }
 
     width: 48px;
     height: 48px;
@@ -47,40 +35,18 @@ export component PlayButton inherits Rectangle {
     animate press { duration: root.down ? 60ms : 420ms; easing: root.down ? ease-out : cubic-bezier(0.3, 2.4, 0.5, 1); }
     property <float> lit: touch.has-hover && root.enabled ? 1 : 0;
     animate lit { duration: Theme.quick; }
-    // The light in the glass follows the pointer.
-    property <float> light-x: touch.has-hover ? clamp(touch.mouse-x / root.width * 2 - 1, -1, 1) : 0;
-    property <float> light-y: touch.has-hover ? clamp(touch.mouse-y / root.height * 2 - 1, -1, 1) : 0;
-    animate light-x, light-y { duration: 180ms; easing: ease-out; }
-    // The ring that leaves the ball. Moves only on its way out.
-    property <float> ring: 1;
-    property <bool> ringing;
-    animate ring { duration: 620ms; easing: ease-out; enabled: root.ringing; }
-    function act() {
-        root.ringing = false;
-        root.ring = 0;
-        root.ringing = true;
-        root.ring = 1;
-        root.clicked();
-    }
 
-    // The glow and the ring reach out of the button.
+    Rectangle {
+        border-radius: self.width / 2;
+        background: Theme.selected.mix(Theme.selected.with-alpha(0), root.lit);
+    }
     Image {
-        property <length> side: root.width / 0.6;
-        x: (parent.width - self.width) / 2;
-        y: (parent.height - self.height) / 2;
-        width: self.side;
-        height: self.side;
+        width: 100%;
+        height: 100%;
         image-fit: ImageFit.fill;
-        source: Painter.orb({
-            color: Theme.orb,
-            paused-sign: root.paused-sign,
-            press: root.press,
-            lit: root.lit,
-            light-x: root.light-x,
-            light-y: root.light-y,
-            ring: root.ring,
-            wait: root.waiting ? mod(animation-tick() / 900ms, 1) : -1,
-        }, round(self.side / 1px * root.scale));
+        // Breathes while it waits.
+        opacity: root.waiting ? 0.6 + 0.4 * cos(mod(animation-tick() / 1100ms, 1) * 360deg) : 1;
+        source: Painter.sign(root.paused-sign, root.press, Theme.text, round(root.width / 1px * root.scale));
     }
 
     touch := TouchArea {
@@ -88,7 +54,7 @@ export component PlayButton inherits Rectangle {
         mouse-cursor: MouseCursor.pointer;
         // Already when it goes down, like the keys of a real player.
         pointer-event(event) => {
-            if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) { root.act(); }
+            if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) { root.clicked(); }
         }
         Tooltip { text: root.playing ? @markdown("Pause") : @markdown("Play"); }
     }

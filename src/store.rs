@@ -34,6 +34,23 @@ impl Saved {
     pub fn complete(&self) -> bool {
         self.seen >= self.total
     }
+
+    /// Takes out every entry of this song. False if there is none.
+    pub fn remove(&mut self, uri: &str) -> bool {
+        let mut gone = 0;
+        self.rows.retain_mut(|row| {
+            let Item::Song(track) = row else { return true };
+            if track.uri == uri {
+                gone += 1;
+                return false;
+            }
+            track.position -= gone;
+            true
+        });
+        self.total -= gone;
+        self.seen -= gone;
+        gone > 0
+    }
 }
 
 pub struct Store {

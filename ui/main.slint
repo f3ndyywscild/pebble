@@ -3,8 +3,8 @@ import { Bar, Cover, Field, IconButton, Link as TextLink, Option, People, Person
 import { LyricLine, LyricsView } from "lyrics.slint";
 import { FlyingCover, NowPlaying } from "now.slint";
 import { TitleBar } from "frame.slint";
-import { OrbLook, Painter, PlayButton } from "play.slint";
-export { OrbLook, Painter, Theme }
+import { Painter, PlayButton } from "play.slint";
+export { Painter, Theme }
 
 // A place in the window; the radius is for its corners.
 export struct Pane {
@@ -55,7 +55,7 @@ export struct PlaylistEntry {
 }
 
 export enum Page { sign-in, key, pair, player, sign-out }
-export enum ListKind { liked, playlist, search, files, album, artist }
+export enum ListKind { liked, playlist, search, files, album, artist, albums, queue }
 export enum Link { dashboard, soloist-key, current-song }
 
 component Heading inherits Text {
@@ -185,13 +185,14 @@ component Setup inherits Rectangle {
     }
 }
 
-// Where a song can be added. Without an id, the liked songs.
+// What can be done with a song. A playlist has an id.
+export enum ShelfKind { heading, queue, remove, liked, create, playlist }
 export struct Shelf {
+    kind: ShelfKind,
     id: string,
     name: string,
     // The song is in there already.
     chosen: bool,
-    heading: bool,
 }
 
 // Something to play on. Without an id, whatever Windows uses.
@@ -242,6 +243,12 @@ component PlayerBar inherits Rectangle {
     in property <bool> is-file;
     in property <bool> lyrics-open;
     callback toggle-lyrics();
+    in property <bool> queue-open;
+    callback toggle-queue();
+    // Whether the user likes the song, if that is known.
+    in property <bool> liked;
+    in property <bool> heart-known;
+    callback toggle-heart();
     // The large view of the song is open.
     in property <bool> now-open;
     callback toggle-now();
@@ -280,7 +287,7 @@ component PlayerBar inherits Rectangle {
         spacing: 16px;
 
         HorizontalLayout {
-            width: 270px;
+            width: 286px;
             spacing: 12px;
             property <bool> on-spotify: root.track-uri != "" && !root.is-file;
             Rectangle {
@@ -342,11 +349,19 @@ component PlayerBar inherits Rectangle {
                     overflow: elide;
                 }
             }
-            if self.on-spotify: VerticalLayout {
+            if root.track-uri != "": VerticalLayout {
                 alignment: center;
+                if root.heart-known: IconButton {
+                    size: 32px;
+                    icon: root.liked ? "\u{eb52}" : "\u{eb51}";
+                    label: root.liked ? "Remove from Liked songs" : "Add to Liked songs";
+                    tinted: root.liked;
+                    clicked => { root.toggle-heart(); }
+                }
                 IconButton {
+                    size: 32px;
                     icon: "\u{e710}";
-                    label: "Add to a playlist or Liked songs";
+                    label: "Add to a playlist or the queue";
                     clicked => { root.add(self.absolute-position); }
                 }
             }
@@ -394,7 +409,7 @@ component PlayerBar inherits Rectangle {
         }
 
         HorizontalLayout {
-            width: 206px;
+            width: 244px;
             spacing: 4px;
             VerticalLayout {
                 alignment: center;
@@ -403,6 +418,15 @@ component PlayerBar inherits Rectangle {
                     label: root.lyrics-open ? "Hide the lyrics" : "Lyrics";
                     active: root.lyrics-open;
                     clicked => { root.toggle-lyrics(); }
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                IconButton {
+                    icon: "\u{e8fd}";
+                    label: root.queue-open ? "Hide the queue" : "Queue";
+                    active: root.queue-open;
+                    clicked => { root.toggle-queue(); }
                 }
             }
             VerticalLayout {
@@ -479,6 +503,8 @@ export component Tray inherits SystemTrayIcon {
     in property <bool> playing;
     in property <bool> ready;
     in property <string> song;
+    in property <string> sleep;
+    callback cycle-sleep();
     in-out property <bool> sounds: true;
     callback sounds-changed();
     callback open();
@@ -497,6 +523,7 @@ export component Tray inherits SystemTrayIcon {
         MenuItem { title: root.playing ? "Pause" : "Play"; enabled: root.ready; activated => { root.toggle-play(); } }
         MenuItem { title: "Next song"; enabled: root.ready; activated => { root.next(); } }
         MenuSeparator { }
+        MenuItem { title: root.sleep != "" ? root.sleep : "Sleep timer"; activated => { root.cycle-sleep(); } }
         MenuItem { title: "Button sounds"; checkable: true; checked <=> root.sounds; activated => { root.sounds-changed(); } }
         MenuItem { title: "Sign out..."; activated => { root.sign-out(); } }
         MenuItem { title: "Quit"; activated => { root.quit(); } }
@@ -523,19 +550,16 @@ export component MainWindow inherits Window {
     property <color> accent: Theme.accent;
     property <color> accent-text: Theme.accent-text;
     property <color> accent-glass: Theme.accent-glass;
-    property <color> orb: Theme.orb;
     property <bool> softly;
-    animate accent, accent-text, accent-glass, orb { duration: 500ms; easing: ease-in-out; enabled: root.softly; }
+    animate accent, accent-text, accent-glass { duration: 500ms; easing: ease-in-out; enabled: root.softly; }
     changed accent => { Theme.accent = root.accent; }
     changed accent-text => { Theme.accent-text = root.accent-text; }
     changed accent-glass => { Theme.accent-glass = root.accent-glass; }
-    changed orb => { Theme.orb = root.orb; }
-    public function tint(accent: color, text: color, glass: color, orb: color, softly: bool) {
+    public function tint(accent: color, text: color, glass: color, softly: bool) {
         root.softly = softly;
         root.accent = accent;
         root.accent-text = text;
         root.accent-glass = glass;
-        root.orb = orb;
     }
 
     // The large view of the current song, in place of the lists.
@@ -688,6 +712,17 @@ export component MainWindow inherits Window {
     in property <string> total: "0:00";
     in property <float> volume;
     in property <bool> is-file;
+    in property <bool> liked;
+    in property <bool> heart-known;
+    callback toggle-heart();
+    callback toggle-queue();
+    // The open album is one of the user's, if that is known.
+    in property <bool> album-saved;
+    in property <bool> album-known;
+    callback toggle-album();
+    // When the music stops by itself; empty if it does not.
+    in property <string> sleep;
+    callback cycle-sleep();
 
     callback sign-in(string);
     callback install(string);
@@ -697,6 +732,7 @@ export component MainWindow inherits Window {
     callback open-link(Link);
     callback open-liked();
     callback open-files();
+    callback open-albums();
     callback choose-folder();
     callback open-playlist(int);
     // The second value is true when the user pressed Enter.
@@ -795,7 +831,7 @@ export component MainWindow inherits Window {
     default-font-family: "Segoe UI Variable Text";
     preferred-width: 940px;
     preferred-height: 654px;
-    min-width: 760px;
+    min-width: 830px;
     min-height: 474px;
 
     Timer {
@@ -862,7 +898,8 @@ export component MainWindow inherits Window {
                 for shelf in root.shelves: Option {
                     height: 38px;
                     title: shelf.name;
-                    heading: shelf.heading;
+                    heading: shelf.kind == ShelfKind.heading;
+                    icon: shelf.kind == ShelfKind.queue ? "\u{e8fd}" : shelf.kind == ShelfKind.remove ? "\u{e74d}" : shelf.kind == ShelfKind.liked ? (shelf.chosen ? "\u{eb52}" : "\u{eb51}") : shelf.kind == ShelfKind.create ? "\u{e710}" : "\u{e90b}";
                     chosen: shelf.chosen;
                     // In this order: closing ends this row, and its name with it.
                     clicked => { root.choose-shelf(shelf); shelves-menu.close(); }
@@ -971,6 +1008,13 @@ export component MainWindow inherits Window {
                     }
                     Row {
                         height: 48px;
+                        icon: "\u{e93c}";
+                        title: "Albums";
+                        active: root.list-kind == ListKind.albums;
+                        chosen => { search-box.text = ""; root.open-albums(); }
+                    }
+                    Row {
+                        height: 48px;
                         icon: "\u{e8b7}";
                         title: "Files";
                         active: root.list-kind == ListKind.files;
@@ -1006,7 +1050,7 @@ export component MainWindow inherits Window {
                     spacing: 14px;
                     opacity: root.swapped * (1 - root.opened);
                     header := HorizontalLayout {
-                        property <bool> small: root.lyrics-open || root.list-kind == ListKind.search;
+                        property <bool> small: root.lyrics-open || root.list-kind == ListKind.search || root.list-kind == ListKind.queue || root.list-kind == ListKind.albums;
                         height: self.small ? 44px : 104px;
                         padding-left: 6px;
                         spacing: 18px;
@@ -1052,6 +1096,7 @@ export component MainWindow inherits Window {
                                         : root.loading ? "Loading..."
                                         : root.unlisted || (root.list-kind == ListKind.files && !root.has-folder) ? ""
                                         : root.list-kind == ListKind.artist ? "Artist"
+                                        : root.list-kind == ListKind.albums ? (root.songs.length == 1 ? "1 album" : root.songs.length + " albums")
                                         : root.list-kind == ListKind.album ? " \u{b7} " + (root.list-year != "" ? root.list-year + " \u{b7} " : "") + parent.count
                                         : root.more-found ? parent.count + ". Press Enter for more" : parent.count;
                                     font-size: 13px;
@@ -1068,7 +1113,13 @@ export component MainWindow inherits Window {
                                 TextButton { text: "Play"; icon: "\u{f5b0}"; primary: true; enabled: parent.playable; clicked => { root.play-all(false); } }
                                 TextButton { text: "Shuffle"; icon: "\u{e8b1}"; enabled: parent.playable; clicked => { root.play-all(true); } }
                                 if root.list-kind == ListKind.files: TextButton { text: root.has-folder ? "Change folder" : "Choose folder"; icon: "\u{e8b7}"; clicked => { root.choose-folder(); } }
+                                if root.list-kind == ListKind.album && root.album-known: TextButton { text: root.album-saved ? "Saved" : "Save"; icon: root.album-saved ? "\u{eb52}" : "\u{eb51}"; clicked => { root.toggle-album(); } }
                             }
+                        }
+                        if root.list-kind == ListKind.queue && !root.lyrics-open: VerticalLayout {
+                            alignment: center;
+                            padding-right: 16px;
+                            TextButton { text: root.sleep != "" ? root.sleep : "Sleep timer"; icon: "\u{e916}"; primary: root.sleep != ""; clicked => { root.cycle-sleep(); } }
                         }
                     }
                     Rectangle {
@@ -1094,7 +1145,7 @@ export component MainWindow inherits Window {
                                 vertical-stretch: 1;
                                 horizontal-alignment: center;
                                 vertical-alignment: center;
-                                text: root.unlisted ? "Spotify only lists the songs of your own playlists.\nYou can still play this one." : root.list-kind == ListKind.search ? "Nothing found. Try other words." : root.list-kind != ListKind.files ? "No songs here yet." : root.has-folder ? "There is no music in this folder." : "Choose a folder with music on this computer.\nIt stays here: your music is not uploaded.";
+                                text: root.unlisted ? "Spotify only lists the songs of your own playlists.\nYou can still play this one." : root.list-kind == ListKind.search ? "Nothing found. Try other words." : root.list-kind == ListKind.queue ? "Nothing comes next.\nPoint at a song and press + to put it here." : root.list-kind == ListKind.albums ? "No saved albums yet." : root.list-kind != ListKind.files ? "No songs here yet." : root.has-folder ? "There is no music in this folder." : "Choose a folder with music on this computer.\nIt stays here: your music is not uploaded.";
                             }
                             songs-view := ListView {
                                 vertical-stretch: 1;
@@ -1130,7 +1181,7 @@ export component MainWindow inherits Window {
                                         details: song.artist;
                                         people: root.people-of(song.people);
                                         album: song.album;
-                                        addable: self.is-song && root.list-kind != ListKind.files;
+                                        addable: self.is-song;
                                         length-text: song.length;
                                         active: self.is-song && song.uri == (root.starting != "" ? root.starting : root.track-uri);
                                         waiting: self.is-song && song.uri == root.starting;
@@ -1190,6 +1241,11 @@ export component MainWindow inherits Window {
                 volume: root.volume;
                 is-file: root.is-file;
                 lyrics-open: root.now-open ? root.now-lyrics : root.lyrics-open;
+                queue-open: root.list-kind == ListKind.queue && !root.now-open && !root.lyrics-open;
+                toggle-queue => { search-box.text = ""; root.toggle-queue(); }
+                liked: root.liked;
+                heart-known: root.heart-known;
+                toggle-heart => { root.toggle-heart(); }
                 toggle-lyrics => { root.toggle-lyrics(); }
                 now-open: root.now-open;
                 toggle-now => { root.now-open = !root.now-open; }

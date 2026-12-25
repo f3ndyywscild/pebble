@@ -31,7 +31,9 @@ impl Hope {
             Hope::Do(Command::Volume(_)) => 2,
             Hope::Do(Command::Shuffle(_)) => 3,
             Hope::Do(Command::Repeat(_)) => 4,
-            Hope::Do(Command::Next | Command::Previous | Command::Activate) => 5,
+            Hope::Do(Command::Next | Command::Previous) => 5,
+            // These change nothing that the controls show.
+            Hope::Do(Command::Activate | Command::Enqueue(_) | Command::ListQueue) => 6,
         }
     }
 
@@ -80,7 +82,7 @@ impl Entry {
             Hope::Do(Command::Next | Command::Previous) => {
                 self.met || !same_song || state.position_now(now) < self.position
             }
-            Hope::Do(Command::Activate) => true,
+            Hope::Do(Command::Activate | Command::Enqueue(_) | Command::ListQueue) => true,
         }
     }
 

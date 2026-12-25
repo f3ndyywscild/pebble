@@ -23,6 +23,8 @@ win32job = "2"
 rodio = { version = "0.23", default-features = false, features = ["playback", "flac", "mp3", "mp4", "symphonia-alac", "vorbis", "wav"] }
 lofty = "0.26"
 rfd = { version = "0.18", default-features = false }
+# For the media keys and the media controls of Windows.
+windows = { version = "0.62", features = ["Media", "Storage_Streams", "Win32_System_WinRT", "Win32_UI_WindowsAndMessaging"] }
 windows-sys = { version = "0.61", features = ["Win32_Globalization"] }
 zip = { version = "9", default-features = false, features = ["deflate"] }
 

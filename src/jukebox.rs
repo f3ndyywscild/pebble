@@ -4,7 +4,7 @@
 use crate::api::Track;
 use crate::files::{self, careful};
 use crate::outputs::Choice;
-use crate::soloist::{now_ms, Command, Repeat, State};
+use crate::soloist::{now_ms, Command, Repeat, State, Upcoming, QUEUE_LIMIT};
 use rodio::source::SeekError;
 use rodio::{
     ChannelCount, CpalError, CpalErrorKind, Decoder, DeviceSinkBuilder, MixerDeviceSink, Player, Sample, SampleRate,
@@ -32,6 +32,10 @@ pub enum Order {
         volume: u8,
     },
     Do(Command),
+    /// Plays this file after the current one.
+    Enqueue(Track),
+    /// Goes on with one of the next songs, counted from 0.
+    Jump(usize),
     /// The user chose another sound output.
     Reopen,
     /// Forgets the queue.
@@ -44,6 +48,11 @@ struct Queue {
     /// Indices of `tracks` in the order they are played.
     order: Vec<usize>,
     at: usize,
+    /// How many of the songs after the current one the user put there.
+    queued: usize,
+    /// How many `tracks` there were at the start. Those the user put into the
+    /// queue come after them and are only played once.
+    own: usize,
     shuffle: bool,
     repeat: Repeat,
 }
@@ -52,6 +61,8 @@ impl Queue {
     fn start(&mut self, tracks: Vec<Track>, first: Option<usize>, shuffle: bool) {
         self.order = (0..tracks.len()).collect();
         self.at = first.unwrap_or(0).min(tracks.len().saturating_sub(1));
+        self.own = tracks.len();
+        self.queued = 0;
         self.tracks = tracks;
         self.shuffle = shuffle;
         if shuffle && first.is_none() {
@@ -69,26 +80,56 @@ impl Queue {
     fn set_shuffle(&mut self, on: bool) {
         self.shuffle = on;
         let Some(&current) = self.order.get(self.at) else { return };
-        self.order = (0..self.tracks.len()).collect();
-        self.at = current;
+        // What the user put into the queue stays next.
+        let queued = self.order[self.at + 1..][..self.queued].to_vec();
+        // A song from the queue has no place of its own, but the one before has.
+        let before = self.order[..self.at].iter().rfind(|i| **i < self.own);
+        let place = if current < self.own { current } else { before.map_or(0, |i| i + 1) };
+        self.order = (0..self.own).filter(|i| *i != current).collect();
+        self.at = if on { 0 } else { place };
+        self.order.insert(self.at, current);
         if on {
-            self.order.swap(0, current);
-            self.at = 0;
             crate::mix(&mut self.order[1..]);
         }
+        self.order.splice(self.at + 1..self.at + 1, queued);
+    }
+
+    fn enqueue(&mut self, track: Track) {
+        self.queued += 1;
+        self.order.insert(self.at + self.queued, self.tracks.len());
+        self.tracks.push(track);
+    }
+
+    /// The songs after the current one.
+    fn upcoming(&self) -> Vec<Upcoming> {
+        let next = self.order.iter().skip(self.at + 1).take(QUEUE_LIMIT).enumerate();
+        next.map(|(position, i)| Upcoming {
+            track: Track { position, ..self.tracks[*i].clone() },
+            queued: position < self.queued,
+        })
+        .collect()
+    }
+
+    fn jump(&mut self, to: usize) {
+        self.at = (self.at + 1 + to).min(self.order.len().saturating_sub(1));
+        self.queued = self.queued.saturating_sub(to + 1);
     }
 
     /// Returns false at the end, and goes back to the start.
     fn next(&mut self) -> bool {
         self.at += 1;
+        self.queued = self.queued.saturating_sub(1);
         if self.at < self.order.len() {
             return true;
         }
+        self.order.retain(|i| *i < self.own);
         self.at = 0;
         self.repeat != Repeat::Off
     }
 
     fn previous(&mut self) {
+        // The song that is left comes before them now.
+        self.queued = 0;
         self.at = match self.at {
             0 if self.repeat != Repeat::Off => self.order.len().saturating_sub(1),
             at => at.saturating_sub(1),
@@ -111,7 +152,7 @@ struct Output {
     lost: Arc<AtomicBool>,
 }
 
-struct Jukebox<S, P> {
+struct Jukebox<S, U, P> {
     choice: Arc<Choice>,
     queue: Queue,
     output: Option<Output>,
@@ -121,11 +162,18 @@ struct Jukebox<S, P> {
     measured: u64,
     volume: u8,
     on_state: S,
+    on_upcoming: U,
     on_problem: P,
 }
 
 /// Runs until the sender is gone.
-pub fn run(orders: Receiver<Order>, choice: Arc<Choice>, on_state: impl Fn(State), on_problem: impl Fn(String)) {
+pub fn run(
+    orders: Receiver<Order>,
+    choice: Arc<Choice>,
+    on_state: impl Fn(State),
+    on_upcoming: impl Fn(Vec<Upcoming>),
+    on_problem: impl Fn(String),
+) {
     let mut jukebox = Jukebox {
         choice,
         queue: Queue::default(),
@@ -134,6 +182,7 @@ pub fn run(orders: Receiver<Order>, choice: Arc<Choice>, on_state: impl Fn(State
         measured: 0,
         volume: 50,
         on_state,
+        on_upcoming,
         on_problem,
     };
     loop {
@@ -150,7 +199,7 @@ pub fn run(orders: Receiver<Order>, choice: Arc<Choice>, on_state: impl Fn(State
     }
 }
 
-impl<S: Fn(State), P: Fn(String)> Jukebox<S, P> {
+impl<S: Fn(State), U: Fn(Vec<Upcoming>), P: Fn(String)> Jukebox<S, U, P> {
     fn obey(&mut self, order: Order) {
         match order {
             Order::Start { tracks, first, shuffle, volume } => {
@@ -164,6 +213,12 @@ impl<S: Fn(State), P: Fn(String)> Jukebox<S, P> {
                 self.paused_at = Duration::ZERO;
             }
             Order::Do(command) => self.command(command),
+            Order::Enqueue(track) if !self.queue.tracks.is_empty() => self.queue.enqueue(track),
+            Order::Enqueue(_) => {}
+            Order::Jump(to) => {
+                self.queue.jump(to);
+                self.play(Duration::ZERO);
+            }
             Order::Reopen if self.output.is_some() => {
                 self.pause();
                 self.play(self.paused_at);
@@ -175,7 +230,7 @@ impl<S: Fn(State), P: Fn(String)> Jukebox<S, P> {
 
     fn command(&mut self, command: Command) {
         match command {
-            Command::Activate => {}
+            Command::Activate | Command::Enqueue(_) | Command::ListQueue => {}
             Command::Play if self.output.is_some() => {}
             Command::Play => self.play(self.paused_at),
             Command::Pause => self.pause(),
@@ -310,6 +365,7 @@ impl<S: Fn(State), P: Fn(String)> Jukebox<S, P> {
             state.position_at_ms = now_ms();
         }
         (self.on_state)(state);
+        (self.on_upcoming)(self.queue.upcoming());
     }
 }
 
@@ -441,6 +497,39 @@ mod tests {
     }
 
     #[test]
+    fn songs_put_into_the_queue_come_next_and_only_once() {
+        let extra = |name: &str| Track { title: name.into(), uri: name.into(), ..Track::default() };
+        let titles =
+            |queue: &Queue| queue.upcoming().iter().map(|u| u.track.title.clone()).collect::<Vec<_>>().join(" ");
+        let mut queue = Queue { repeat: Repeat::Context, ..Queue::default() };
+        queue.start(tracks(5), Some(1), false);
+        queue.enqueue(extra("x"));
+        queue.enqueue(extra("y"));
+        assert_eq!(titles(&queue), "x y 2 3 4");
+        assert!(queue.upcoming().iter().map(|u| u.queued).eq([true, true, false, false, false]));
+        // Shuffling leaves them where they are.
+        queue.set_shuffle(true);
+        assert!(titles(&queue).starts_with("x y ") && queue.upcoming().len() == 6);
+        assert!(queue.next());
+        queue.set_shuffle(false);
+        assert_eq!((queue.current().unwrap().title.as_str(), titles(&queue).as_str()), ("x", "y 2 3 4"));
+        queue.start(tracks(5), Some(1), false);
+        queue.enqueue(extra("x"));
+        queue.next();
+        queue.set_shuffle(false);
+        assert_eq!(titles(&queue), "2 3 4");
+        queue.jump(1);
+        assert_eq!((at(&queue), queue.queued), (3, 0));
+        queue.jump(50);
+        assert_eq!(at(&queue), 4);
+        assert!(queue.next() && titles(&queue) == "1 2 3 4", "from the start, without the added song");
+        queue.enqueue(extra("z"));
+        queue.previous();
+        queue.enqueue(extra("w"));
+        assert!(titles(&queue).starts_with("w"));
+    }
+
+    #[test]
     fn a_decoder_that_panics_ends_the_song() {
         let mut left = 3;
         let broken = rodio::source::from_factory(move || {
@@ -461,7 +550,7 @@ mod tests {
         drop(send);
         let (states, problems) = (std::cell::RefCell::new(Vec::<State>::new()), std::cell::Cell::new(0));
         let choice = Arc::new(Choice::load("none".into()));
-        run(orders, choice, |s| states.borrow_mut().push(s), |_| problems.set(problems.get() + 1));
+        run(orders, choice, |s| states.borrow_mut().push(s), |_| {}, |_| problems.set(problems.get() + 1));
         let states = states.into_inner();
         assert_eq!(states.iter().map(|s| s.title.as_str()).collect::<Vec<_>>(), ["0", "1", "", ""]);
         assert!(states.iter().all(|s| !s.playing));

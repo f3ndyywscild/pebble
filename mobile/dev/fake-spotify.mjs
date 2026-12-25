@@ -41,14 +41,17 @@ export function fakeSpotify({ likes = LIKED } = {}) {
   let refresh = 'refresh0';
   let phone = null; // { id, name, events }
   const computer = { id: 'computer', name: 'Pebble', type: 'Computer' };
-  const player = { device: null, uris: [], context: null, index: 0, playing: false, position: 0, at: 0, shuffle: false, repeat: 'off', volume: { computer: 65 } };
+  const player = { device: null, uris: [], context: null, index: 0, queued: 0, playing: false, position: 0, at: 0, shuffle: false, repeat: 'off', volume: { computer: 65 } };
   const faults = { status: 0, count: 0, after: 1, path: '' };
   const requests = {}; // how many of each kind came
   const elsewhere = { count: 0, uri: '' };
   const liked = new Set();
   const gone = new Set(); // no longer liked
+  const albums = new Set([0, 3, 5].map((n) => `spotify:album:album${n}`)); // saved ones
+  const made = []; // new playlists
+  const removed = {}; // songs taken out of playlists
   const added = {}; // songs added to playlists
-  const snapshot = (id) => `state${added[id]?.length ?? 0}`;
+  const snapshot = (id) => `state${added[id]?.length ?? 0}${removed[id] ? `-${removed[id].size}` : ''}`;
   let readOnly = false; // signed in without permission to change anything
 
   const trackOf = (uri, origin) => makeTrack(Number(uri.replace(/\D/g, '')), origin);
@@ -70,6 +73,7 @@ export function fakeSpotify({ likes = LIKED } = {}) {
     const last = player.uris.length - 1;
     const next = player.index + by;
     player.index = next > last ? 0 : Math.max(next, 0);
+    player.queued = by > 0 ? Math.max(player.queued - by, 0) : 0;
     move(0, next <= last || player.repeat !== 'off');
   }
 
@@ -85,7 +89,7 @@ export function fakeSpotify({ likes = LIKED } = {}) {
     const at = PLAYLISTS.findIndex(([name]) => name === id);
     if (id.startsWith('album')) return albumSongs(Number(id.slice(5))).map((i) => `spotify:track:demo${i}`);
     if (id.startsWith('artist')) return Array.from({ length: 10 }, (_, i) => `spotify:track:demo${Number(id.slice(6)) + i * 7}`);
-    return [...Array.from({ length: PLAYLISTS[at]?.[2] ?? 0 }, (_, i) => `spotify:track:demo${at * 31 + i}`), ...(added[id] ?? [])];
+    return [...Array.from({ length: PLAYLISTS[at]?.[2] ?? 0 }, (_, i) => `spotify:track:demo${at * 31 + i}`), ...(added[id] ?? [])].filter((uri) => !removed[id]?.has(uri));
   };
 
   /** Answers a request to the Web API with `[status, body]`. */
@@ -99,19 +103,31 @@ export function fakeSpotify({ likes = LIKED } = {}) {
     const change = /^me\/library$|^playlists\/(\w+)\/items$/.exec(path);
     if (method !== 'GET' && change) {
       if (readOnly) return [403, { error: { message: 'Insufficient client scope' } }];
+      if (change[1] && method === 'DELETE') {
+        for (const { uri } of body.items) (removed[change[1]] ??= new Set()).add(uri);
+        return [200, { snapshot_id: snapshot(change[1]) }];
+      }
       if (change[1]) {
         (added[change[1]] ??= []).push(...body.uris);
         return [201, { snapshot_id: snapshot(change[1]) }];
       }
       for (const uri of query.get('uris').split(',')) {
-        if (method === 'PUT') liked.add(uri);
+        if (uri.startsWith('spotify:album:')) albums[method === 'PUT' ? 'add' : 'delete'](uri);
+        else if (method === 'PUT') liked.add(uri);
         else { liked.delete(uri); gone.add(uri); }
       }
       return [200];
     }
+    if (method === 'POST' && path === 'me/playlists') {
+      if (readOnly) return [403, { error: { message: 'Insufficient client scope' } }];
+      made.unshift([`made${made.length}`, body.name, body.public]);
+      return [201, { id: made[0][0] }];
+    }
     if (method === 'GET') {
       if (path === 'me') return [200, { id: 'me' }];
-      if (path === 'me/library/contains') return [200, query.get('uris').split(',').map((uri) => liked.has(uri))];
+      if (path === 'me/library/contains') return [200, query.get('uris').split(',').map((uri) => liked.has(uri) || albums.has(uri))];
+      if (path === 'me/albums') return [200, { items: [...albums].map((uri) => ({ album: makeAlbum(Number(uri.replace(/\D/g, '')), origin) })), next: null }];
+      if (path === 'me/player/queue') return [200, { queue: player.uris.slice(player.index + 1, player.index + 21).map((uri) => trackOf(uri, origin)) }];
       const [, kind, which, part] = /^(tracks|albums|artists)\/[a-z]+(\d+)(?:\/([a-z-]+))?$/.exec(path) ?? [];
       const n = Number(which);
       if (kind === 'tracks') return [200, makeTrack(n, origin)];
@@ -129,7 +145,7 @@ export function fakeSpotify({ likes = LIKED } = {}) {
       }
       if (kind === 'artists') return [200, { ...artist(n), images: images(n, origin) }];
       if (path === 'me/playlists') {
-        const items = PLAYLISTS.map(([id, name], i) => ({
+        const items = [...made, ...PLAYLISTS].map(([id, name], i) => ({
           id, name, uri: `spotify:playlist:${id}`, owner: { id: id === 'foreign' ? 'you' : 'me' }, images: id === 'empty' ? null : [{ url: `${origin}/fake/cover/${(i + 3) % 10}/300.svg`, width: null }],
         }));
         return [200, { items, next: null }];
@@ -182,16 +198,20 @@ export function fakeSpotify({ likes = LIKED } = {}) {
         break;
       case 'PUT me/player/play':
         if (body?.context_uri) {
-          Object.assign(player, { uris: listUris(body.context_uri.split(':')[2]), context: body.context_uri, index: body.offset?.position ?? 0 });
+          Object.assign(player, { uris: listUris(body.context_uri.split(':')[2]), context: body.context_uri, index: body.offset?.position ?? 0, queued: 0 });
           move(0, true);
         } else if (body?.uris) {
           if (body.uris.length > 100) return [400, { error: { message: 'Too many songs' } }];
-          Object.assign(player, { uris: body.uris, context: null, index: 0 });
+          Object.assign(player, { uris: body.uris, context: null, index: 0, queued: 0 });
           move(0, true);
         } else move(now(), true);
         break;
       case 'PUT me/player/pause': move(now(), false); break;
       case 'POST me/player/next': skip(1); break;
+      case 'POST me/player/queue':
+        player.queued++;
+        player.uris.splice(player.index + player.queued, 0, query.get('uri'));
+        break;
       case 'POST me/player/previous': skip(-1); break;
       case 'PUT me/player/seek': move(Number(query.get('position_ms'))); break;
       case 'PUT me/player/shuffle': player.shuffle = query.get('state') === 'true'; break;

@@ -2,7 +2,7 @@
 
 use crate::auth::{self, AuthError, Tokens};
 use crate::remote::Device;
-use crate::soloist::{now_ms, Command, Repeat, State};
+use crate::soloist::{now_ms, Command, Repeat, State, Upcoming, QUEUE_LIMIT};
 use crate::store::{Saved, Store};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -365,7 +365,16 @@ impl Api {
             let query = query.iter().copied();
             let result = match method {
                 Method::Get => self.agent.get(url).query_pairs(query).header("Authorization", &bearer).call(),
-                Method::Delete => self.agent.delete(url).query_pairs(query).header("Authorization", &bearer).call(),
+                Method::Delete => {
+                    let request = self.agent.delete(url).query_pairs(query).header("Authorization", &bearer);
+                    match body {
+                        Some(body) => {
+                            let request = request.header("Content-Type", "application/json");
+                            request.force_send_body().send(body.to_string())
+                        }
+                        None => request.call(),
+                    }
+                }
                 Method::Put | Method::Post => {
                     let request = if method == Method::Put { self.agent.put(url) } else { self.agent.post(url) };
                     request
@@ -832,22 +841,15 @@ impl Api {
     pub fn like(&self, uri: &str, like: bool) -> Result<(), ApiError> {
         let method = if like { Method::Put } else { Method::Delete };
         self.send(method, &format!("{API}me/library"), &[("uris", uri)], None)?;
+        if uri.starts_with("spotify:album:") {
+            self.store.doubt("albums");
+            return Ok(());
+        }
         self.edit("liked", |list| {
             if like {
                 return false;
             }
-            let Some(index) = list.rows.iter().position(|r| r.song().is_some_and(|t| t.uri == uri)) else {
-                return false;
-            };
-            list.rows.remove(index);
-            for row in &mut list.rows[index..] {
-                if let Item::Song(track) = row {
-                    track.position -= 1;
-                }
-            }
-            list.total -= 1;
-            list.seen -= 1;
-            true
+            list.remove(uri)
         });
         Ok(())
     }
@@ -890,6 +892,53 @@ impl Api {
         Ok(())
     }
 
+    /// Makes a private playlist with this song in it.
+    pub fn create_playlist(&self, name: &str, uri: &str) -> Result<(), ApiError> {
+        let body = json!({"name": name, "public": false});
+        let reply = self.send(Method::Post, &format!("{API}me/playlists"), &[], Some(&body))?;
+        self.store.doubt("playlists");
+        self.add_to_playlist(&text(&reply["id"]), uri)
+    }
+
+    /// Takes a song out of a playlist, every time it is in there.
+    pub fn remove_from_playlist(&self, playlist: &str, uri: &str) -> Result<(), ApiError> {
+        let url = format!("{API}playlists/{}/items", checked(playlist)?);
+        let reply = self.send(Method::Delete, &url, &[], Some(&json!({"items": [{"uri": uri}]})))?;
+        let name = format!("playlist-{playlist}");
+        let fresh = self.is_fresh(&name, LIST_FRESH);
+        self.edit(&name, |list| {
+            // Otherwise somebody else may have changed it as well.
+            if fresh {
+                list.remove(uri);
+                list.version = text(&reply["snapshot_id"]);
+            }
+            fresh
+        });
+        Ok(())
+    }
+
+    /// The albums the user saved, the latest first.
+    pub fn albums(&self, show: impl FnMut(Option<Header>, Vec<Item>) -> bool) -> Result<(), ApiError> {
+        let fresh = |name: &str| self.is_fresh(name, LIST_FRESH);
+        self.page("albums".to_owned(), fresh, show, |on_page| {
+            let mut page = self.call(&format!("{API}me/albums"), &[("limit", &LIST_PAGE.to_string())], None)?;
+            loop {
+                let albums = list(&page["items"]).filter_map(|saved| parse_album(&saved["album"], true));
+                let wanted = on_page(None, albums.map(Item::Album).collect());
+                let Some(next) = page["next"].as_str().map(str::to_owned).filter(|_| wanted) else { return Ok(()) };
+                page = self.call(&next, &[], None)?;
+            }
+        })
+    }
+
+    /// What plays next on the device that plays. Spotify does not say which of
+    /// it the user put there.
+    pub fn queue(&self) -> Result<Vec<Upcoming>, ApiError> {
+        let reply = self.call(&format!("{API}me/player/queue"), &[], None)?;
+        let songs = list(&reply["queue"]).filter_map(|t| parse_track(t, 0)).take(QUEUE_LIMIT).enumerate();
+        Ok(songs.map(|(position, track)| Upcoming { track: Track { position, ..track }, queued: false }).collect())
+    }
+
     /// The devices Spotify can play on right now.
     pub fn devices(&self) -> Result<Vec<Device>, ApiError> {
         let reply = self.call(&format!("{API}me/player/devices"), &[], None)?;
@@ -919,9 +968,10 @@ impl Api {
         Ok(parse_player(&self.call(&format!("{API}me/player"), &[], None)?))
     }
 
-    pub fn control(&self, command: Command, device: &str) -> Result<(), ApiError> {
+    pub fn control(&self, command: &Command, device: &str) -> Result<(), ApiError> {
         let (method, path, value) = match command {
-            Command::Activate => return Ok(()),
+            Command::Activate | Command::ListQueue => return Ok(()),
+            Command::Enqueue(uri) => (Method::Post, "queue", Some(("uri", uri.clone()))),
             Command::Play => (Method::Put, "play", None),
             Command::Pause => (Method::Put, "pause", None),
             Command::Next => (Method::Post, "next", None),
