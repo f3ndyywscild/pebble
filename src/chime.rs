@@ -52,8 +52,8 @@ fn taps(sound: Sound) -> &'static [(f32, f32, f32, f32)] {
     }
 }
 
-/// How long a tap takes to swell, and to fade to a third, in seconds. Longer ones
-/// ring, and only a single tone does not sound like glass or metal.
+/// How long a tap takes to swell, and to fade to about a third, in seconds.
+/// Longer ones ring, and higher tones on top would sound like glass or metal.
 const SWELL: f32 = 0.004;
 const FADE: f32 = 0.017;
 /// Until nothing of a tap is left.
