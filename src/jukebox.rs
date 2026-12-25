@@ -81,7 +81,8 @@ impl Queue {
         self.shuffle = on;
         let Some(&current) = self.order.get(self.at) else { return };
         // What the user put into the queue stays next.
-        let queued = self.order[self.at + 1..][..self.queued].to_vec();
+        let queued: Vec<_> = self.order[self.at + 1..].iter().copied().filter(|i| *i >= self.own).collect();
+        self.queued = queued.len();
         // A song from the queue has no place of its own, but the one before has.
         let before = self.order[..self.at].iter().rfind(|i| **i < self.own);
         let place = if current < self.own { current } else { before.map_or(0, |i| i + 1) };
@@ -527,6 +528,14 @@ mod tests {
         queue.previous();
         queue.enqueue(extra("w"));
         assert!(titles(&queue).starts_with("w"));
+        // Nor does going back lose them.
+        queue.start(tracks(5), Some(1), false);
+        queue.enqueue(extra("x"));
+        queue.enqueue(extra("y"));
+        queue.previous();
+        assert_eq!(titles(&queue), "1 x y 2 3 4");
+        queue.set_shuffle(true);
+        assert!(titles(&queue).starts_with("x y ") && queue.upcoming().len() == 6);
     }
 
     #[test]

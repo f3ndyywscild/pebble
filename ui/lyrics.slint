@@ -100,7 +100,8 @@ export component LyricsView inherits Rectangle {
     // Goes from 0 to 1 while the lines move up.
     property <float> wave: 1;
     property <bool> waving;
-    animate wave { duration: 1000ms; easing: linear; enabled: root.waving; }
+    // As long as the lines take to move up: every frame of it costs power.
+    animate wave { duration: 700ms; easing: linear; enabled: root.waving; }
     // Far apart at first, and together again at the end.
     property <length> spread: root.wave * (1 - root.wave) * (1 - root.wave) * 6.75 * 7px;
     changed current => {

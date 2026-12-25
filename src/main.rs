@@ -252,6 +252,7 @@ fn main() -> Result<(), slint::PlatformError> {
         queue_asked: Arc::default(),
         heart: Arc::default(),
         sleep: Arc::default(),
+        volume_changes: Arc::default(),
     };
     {
         let choice = app.output.clone();
@@ -404,6 +405,8 @@ struct App {
     /// The song whose heart is shown, and whether the user likes it if known.
     heart: Arc<Mutex<(String, Option<bool>)>>,
     sleep: Arc<Mutex<Sleep>>,
+    /// How often the user changed the volume.
+    volume_changes: Arc<AtomicU64>,
 }
 
 impl App {
@@ -631,8 +634,8 @@ impl App {
                 let app = self.clone();
                 move |upcoming| {
                     // Of its own accord Soloist only tells the first songs.
-                    let cut = upcoming.len() == QUEUE_NEWS && !app.queue_asked.swap(false, SeqCst);
-                    if cut && app.queue_is_open() {
+                    let answer = app.queue_asked.swap(false, SeqCst);
+                    if !answer && upcoming.len() == QUEUE_NEWS && app.queue_is_open() {
                         app.queue_asked.store(true, SeqCst);
                         let _ = app.commands.send(Command::ListQueue);
                     }
@@ -784,13 +787,20 @@ impl App {
     /// Does what the user asked for, and shows it at once.
     fn command(&self, command: Command) {
         self.hope(Hope::Do(command.clone()));
+        if matches!(command, Command::Volume(_)) {
+            self.volume_changes.fetch_add(1, SeqCst);
+        }
         self.tell(command);
     }
 
     /// Tells the player the controls belong to.
     fn tell(&self, command: Command) {
         let controls = self.controls.lock().unwrap();
-        match *controls {
+        self.tell_to(&controls, command);
+    }
+
+    fn tell_to(&self, player: &Controls, command: Command) {
+        match player {
             Controls::Here => _ = self.commands.send(command),
             Controls::Files => _ = self.orders.send(Order::Do(command)),
             Controls::Remote(_) => _ = self.remote.send(remote::Order::Do(command)),
@@ -1295,8 +1305,12 @@ impl App {
         if !is_file {
             let playlists = window.get_playlists();
             let own = |p: &PlaylistEntry| p.editable;
-            if playlists.iter().any(|p| own(&p) && p.uri == window.get_list_uri()) && has_song(&window, &uri) {
-                shelves.push(shelf(ShelfKind::Remove, "Remove from this playlist"));
+            if playlists.iter().any(|p| own(&p) && p.uri == window.get_list_uri()) {
+                match copies_of(&window, &uri) {
+                    0 => {}
+                    1 => shelves.push(shelf(ShelfKind::Remove, "Remove from this playlist")),
+                    n => shelves.push(shelf(ShelfKind::Remove, &format!("Remove all {n} from this playlist"))),
+                }
             }
             shelves.push(shelf(ShelfKind::Heading, "Add to"));
             shelves.push(shelf(ShelfKind::Liked, "Liked songs"));
@@ -1581,15 +1595,23 @@ impl App {
             };
             if is_time {
                 *app.sleep.lock().unwrap() = Sleep::Never;
-                if matches!(sleep, Sleep::At(_)) {
-                    app.fade_out(&state);
-                }
-                app.command(Command::Pause);
-                if state.volume > 0 && !matches!(app.controls(), Controls::Remote(_)) {
-                    wait_until(SILENCE_LIMIT, || !app.is_heard_here());
-                    app.tell(Command::Volume(state.volume));
-                }
                 app.show_sleep();
+                let player = app.controls();
+                let faded = matches!(sleep, Sleep::At(_)) && state.playing && !matches!(player, Controls::Remote(_));
+                if !faded {
+                    return app.command(Command::Pause);
+                }
+                let changes = app.volume_changes.load(SeqCst);
+                let undisturbed = || app.volume_changes.load(SeqCst) == changes;
+                if app.fade_out(&player, state.volume, || undisturbed() && app.controls() == player) {
+                    app.command(Command::Pause);
+                    wait_until(SILENCE_LIMIT, || !app.is_heard_here());
+                }
+                // Whoever changes the volume meanwhile is awake: then it stays so,
+                // and the music goes on.
+                if undisturbed() {
+                    app.tell_to(&player, Command::Volume(state.volume));
+                }
                 return;
             }
             app.show_sleep();
@@ -1601,16 +1623,17 @@ impl App {
         self.state.lock().unwrap().audible() || self.file_state.lock().unwrap().playing
     }
 
-    /// Takes the volume down slowly. On other devices that would take too many
-    /// requests.
-    fn fade_out(&self, state: &State) {
-        if !state.playing || matches!(self.controls(), Controls::Remote(_)) {
-            return;
-        }
+    /// Takes the volume down slowly, but not on other devices, which would take
+    /// too many requests. False if it was not wanted any more.
+    fn fade_out(&self, player: &Controls, volume: u8, wanted: impl Fn() -> bool) -> bool {
         for step in (1..FADE_STEPS).rev() {
-            self.tell(Command::Volume((state.volume as u32 * step / FADE_STEPS) as u8));
+            if !wanted() {
+                return false;
+            }
+            self.tell_to(player, Command::Volume((volume as u32 * step / FADE_STEPS) as u8));
             std::thread::sleep(FADE_STEP);
         }
+        wanted()
     }
 
     fn show_sleep(&self) {
@@ -2486,8 +2509,8 @@ impl From<Item> for Song {
     }
 }
 
-fn has_song(window: &MainWindow, uri: &str) -> bool {
-    window.get_songs().iter().any(|s| s.uri == uri)
+fn copies_of(window: &MainWindow, uri: &str) -> usize {
+    window.get_songs().iter().filter(|s| s.uri == uri).count()
 }
 
 /// Shows what plays next. The list stays where it was scrolled to.
@@ -2528,9 +2551,23 @@ fn show_upcoming(window: &MainWindow, upcoming: Vec<Upcoming>) {
 fn remove_song(window: &MainWindow, uri: &str) {
     let songs = window.get_songs();
     let Some(model) = songs.as_any().downcast_ref::<VecModel<Song>>() else { return };
-    if let Some(index) = model.iter().position(|s| s.uri == uri) {
-        model.remove(index);
-        window.set_songs_total(window.get_songs_total() - 1);
+    // A playlist can hold a song more than once, and Spotify takes out them all.
+    let mut gone = 0;
+    let mut index = 0;
+    while let Some(song) = model.row_data(index) {
+        if song.uri == uri {
+            model.remove(index);
+            gone += 1;
+            continue;
+        }
+        // Clicking a row sends its place in the list to Spotify.
+        if gone > 0 && song.kind == RowKind::Song {
+            model.set_row_data(index, Song { position: song.position - gone, ..song });
+        }
+        index += 1;
+    }
+    if gone > 0 {
+        window.set_songs_total(window.get_songs_total() - gone);
         window.invoke_view_changed();
     }
 }

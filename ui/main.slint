@@ -847,8 +847,7 @@ export component MainWindow inherits Window {
         triggered => { root.tick(); }
     }
     Timer {
-        // More often costs power, and the soft edge of the light hides the steps.
-        interval: 50ms;
+        interval: 33ms;
         running: root.playing && root.shown && root.lyrics-shown && root.lyrics-synced;
         triggered => { root.lyrics-tick(); }
     }
