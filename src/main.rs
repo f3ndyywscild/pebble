@@ -15,7 +15,6 @@ mod light;
 mod lyrics;
 mod media;
 mod outputs;
-mod pond;
 mod remote;
 mod sign;
 mod soloist;
@@ -33,7 +32,7 @@ use lyrics::{Found, Lyrics, Problem};
 use media::Key;
 use outputs::Choice;
 use remote::Device;
-use slint::winit_030::{winit, EventResult, WinitWindowAccessor};
+use slint::winit_030::{winit, WinitWindowAccessor};
 use slint::{
     CloseRequestResponse, Color, ComponentHandle, Image, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString,
     VecModel, Weak,
@@ -47,7 +46,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use winit::event::{ElementState, WindowEvent};
 use winit::platform::windows::{CornerPreference, WindowExtWindows};
 
 slint::include_modules!();
@@ -80,8 +78,6 @@ const SILENCE_LIMIT: Duration = Duration::from_secs(4);
 const HEART_DELAY: Duration = Duration::from_millis(900);
 /// Soloist's own news about the queue are cut off here.
 const QUEUE_NEWS: usize = 10;
-/// Clicking wildly does not cover the window in ripples.
-const MOST_TOUCHES: usize = 14;
 /// Every step is a request then.
 const MAX_REMOTE_JUMP: usize = 8;
 /// The times of the sleep timer in minutes.
@@ -138,27 +134,6 @@ fn main() -> Result<(), slint::PlatformError> {
     let jar = Jar::load(root.join("jar.txt"));
     window.set_jar_empty(jar.is_empty());
     JAR.set(Some(jar));
-    window.set_touches(POND.with(|(model, _)| model.clone()).into());
-    let pointer = Cell::new([0.0; 2]);
-    window.window().on_winit_window_event(move |window, event| {
-        match event {
-            WindowEvent::CursorMoved { position, .. } => {
-                let at = position.to_logical::<f32>(window.scale_factor() as f64);
-                pointer.set([at.x, at.y]);
-            }
-            WindowEvent::MouseInput { state: ElementState::Pressed, .. } => {
-                touch_the_pond(vec![pond::Touch {
-                    at: pointer.get(),
-                    width: 170.0,
-                    strength: 0.6,
-                    ..Default::default()
-                }]);
-            }
-            _ => {}
-        }
-        EventResult::Propagate
-    });
-
     window.on_old_theme({
         let weak = window.as_weak();
         move |progress| {
@@ -1026,12 +1001,7 @@ impl App {
         let weak = self.window.clone();
         window.on_repaint(move || paint_backdrop(&weak.unwrap(), false));
         let weak = self.window.clone();
-        let app = self.clone();
-        window.on_repaint_softly(move || {
-            let window = weak.unwrap();
-            paint_backdrop(&window, true);
-            app.chime(if window.get_now_open() { Sound::Open } else { Sound::Close });
-        });
+        window.on_repaint_softly(move || paint_backdrop(&weak.unwrap(), true));
 
         let app = self.clone();
         window.on_play_song(move |index| {
@@ -1535,8 +1505,7 @@ impl App {
 
     /// Goes on with one of the next songs, counted from 0.
     fn jump(&self, to: usize, uri: String) {
-        self.chime(Sound::Skip);
-        skip_over_the_pond(&self.window.unwrap());
+        self.chime(Sound::Next);
         let controls = self.controls();
         if controls == Controls::Files {
             self.hope(Hope::Start(uri));
@@ -2054,14 +2023,11 @@ impl App {
             move || {
                 let command = make(&app.current());
                 app.chime(match command {
-                    Command::Next => Sound::Skip,
+                    Command::Next => Sound::Next,
                     Command::Previous => Sound::Back,
                     Command::Shuffle(false) | Command::Repeat(Repeat::Off) => Sound::Off,
                     _ => Sound::On,
                 });
-                if command == Command::Next {
-                    skip_over_the_pond(&app.window.unwrap());
-                }
                 app.command(command);
             }
         };
@@ -2151,9 +2117,6 @@ impl App {
         window
             .global::<Painter>()
             .on_sing(|text, sung, bright, dim, light| light::paint(&text, sung, bright, dim, light));
-        window
-            .global::<Painter>()
-            .on_ripple(|age, width| Image::from_rgba8_premultiplied(pond::paint(age, width.clamp(0, 2000) as u32)));
         window.global::<Painter>().on_jar(|_, fallen, glass, width| {
             JAR.with_borrow(|jar| {
                 let Some(jar) = jar else { return Image::default() };
@@ -2282,41 +2245,6 @@ struct Gallery {
     outdated: bool,
 }
 
-/// Lets a pebble skip over the water, from the bar into the distance.
-fn skip_over_the_pond(window: &MainWindow) {
-    let bar = window.get_bar();
-    let from = [bar.x + bar.width / 2.0 + 47.0, bar.y - 64.0];
-    touch_the_pond(pond::skip(from, [bar.width * 0.36, -bar.y * 0.52]));
-}
-
-/// Shows ripples, and nothing any more once they are gone.
-fn touch_the_pond(touches: Vec<pond::Touch>) {
-    POND.with(|(model, timer)| {
-        if model.row_count() + touches.len() > MOST_TOUCHES {
-            return;
-        }
-        let ms = |seconds: f32| (seconds * 1000.0) as i64;
-        model.extend(touches.into_iter().map(|t| {
-            let (to, time) = t.next.unwrap_or_default();
-            Touch {
-                x: t.at[0],
-                y: t.at[1],
-                width: t.width,
-                strength: t.strength,
-                delay: ms(t.delay),
-                goes_on: t.next.is_some(),
-                to_x: to[0],
-                to_y: to[1],
-                time: ms(time),
-            }
-        }));
-        let longest = pond::LASTS + pond::TOUCHES[pond::TOUCHES.len() - 1] + 0.1;
-        timer.start(slint::TimerMode::SingleShot, Duration::from_secs_f32(longest), || {
-            POND.with(|(model, _)| model.set_vec(Vec::new()));
-        });
-    });
-}
-
 /// A song that was heard to its end leaves a pebble in the jar.
 fn fill_jar(window: &MainWindow, state: &State) {
     let old = LAST_STATE.with(|last| last.replace(state.clone()));
@@ -2327,18 +2255,12 @@ fn fill_jar(window: &MainWindow, state: &State) {
         window.set_jar_empty(false);
         window.set_jar_number(window.get_jar_number() + 1);
     }
-    if state.uri != old.uri && !state.uri.is_empty() && !old.uri.is_empty() {
-        let bar = window.get_bar();
-        let at = [bar.x + 44.0, bar.y + 44.0];
-        touch_the_pond(vec![pond::Touch { at, width: 460.0, strength: 0.8, ..Default::default() }]);
-    }
 }
 
 thread_local! {
     static JAR: RefCell<Option<Jar>> = const { RefCell::new(None) };
     /// What was shown before.
     static LAST_STATE: RefCell<State> = RefCell::default();
-    static POND: (Rc<VecModel<Touch>>, slint::Timer) = Default::default();
     /// The media controls of Windows. `Some(None)` if it has none for Pebble.
     static SYSTEM: RefCell<Option<Option<media::Controls>>> = const { RefCell::new(None) };
     static GALLERY: RefCell<Gallery> = RefCell::default();

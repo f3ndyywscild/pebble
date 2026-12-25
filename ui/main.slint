@@ -3,7 +3,7 @@ import { Bar, Cover, Field, IconButton, Link as TextLink, Option, People, Person
 import { LyricLine, LyricsView } from "lyrics.slint";
 import { FlyingCover, NowPlaying } from "now.slint";
 import { TitleBar } from "frame.slint";
-import { Painter, PebbleJar, PlayButton, Ripple, Touch } from "play.slint";
+import { Painter, PebbleJar, PlayButton } from "play.slint";
 export { Painter, Theme }
 
 // A place in the window; the radius is for its corners.
@@ -724,8 +724,6 @@ export component MainWindow inherits Window {
     // When the music stops by itself; empty if it does not.
     in property <string> sleep;
     callback cycle-sleep();
-    // What touches the water in the background right now.
-    in property <[Touch]> touches;
     // Changes with every pebble in the jar.
     in property <int> jar-number;
     in property <bool> jar-empty: true;
@@ -878,9 +876,6 @@ export component MainWindow inherits Window {
         second: root.second-backdrop.picture;
         amount: root.blend;
     }
-
-    // The water under everything else.
-    for touch in root.touches: Ripple { touch: touch; scale: root.scale; }
 
     shelves-menu := PopupWindow {
         close-policy: close-on-click-outside;

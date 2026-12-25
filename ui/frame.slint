@@ -14,8 +14,8 @@ component Circle inherits Rectangle {
     accessible-action-default => { root.clicked(); }
 
     // Easier to hit than to see.
-    width: 20px;
-    property <length> side: touch.pressed ? 11px : 13px;
+    width: 25px;
+    property <length> side: touch.pressed ? 15px : 17px;
     animate side { duration: Theme.quick; easing: ease-out; }
     Rectangle {
         width: root.side;
@@ -27,7 +27,7 @@ component Circle inherits Rectangle {
         Text {
             text: root.sign;
             font-family: Theme.icons;
-            font-size: 7px;
+            font-size: 9px;
             font-weight: 700;
             color: #000000b0;
             opacity: root.signs ? 1 : 0;
@@ -57,8 +57,8 @@ export component TitleBar inherits Rectangle {
         }
         Text {
             // In the middle of the window, but never under the circles.
-            x: 90px;
-            width: parent.width - 180px;
+            x: 105px;
+            width: parent.width - 210px;
             height: 100%;
             text: root.title;
             font-family: "Cascadia Mono";

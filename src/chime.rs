@@ -1,9 +1,8 @@
-//! The quiet sounds of the buttons: a pebble that touches glass. They are
-//! computed when Pebble starts to need them, so there are no sound files.
+//! The quiet sounds of the buttons: short, soft taps. They are computed when they
+//! are needed, so there are no sound files.
 
 use crate::jukebox::open_device;
 use crate::outputs::Choice;
-use crate::pond::TOUCHES;
 use rodio::buffer::SamplesBuffer;
 use rodio::MixerDeviceSink;
 use std::num::NonZero;
@@ -16,21 +15,18 @@ const RATE: u32 = 48_000;
 /// An open sound device costs power, and opening one costs time.
 const KEEP_OPEN: Duration = Duration::from_secs(20);
 /// Louder than this no sound gets, from 0 to 1.
-const PEAK: f32 = 0.11;
+const PEAK: f32 = 0.08;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Sound {
     Play,
     Pause,
-    /// A pebble that skips over water.
-    Skip,
+    Next,
     Back,
     On,
     Off,
     /// Something was added to a list.
     Added,
-    Open,
-    Close,
 }
 
 pub enum Order {
@@ -42,61 +38,48 @@ pub enum Order {
     Reopen,
 }
 
-/// When each touch comes in seconds, how high it is in Hz and how strong.
-fn touches(sound: Sound) -> &'static [(f32, f32, f32)] {
+/// When each tap comes in seconds, where its tone starts and ends in Hz, and how
+/// strong it is.
+fn taps(sound: Sound) -> &'static [(f32, f32, f32, f32)] {
     match sound {
-        Sound::Play => &[(0.0, 1180.0, 1.0)],
-        Sound::Pause => &[(0.0, 880.0, 1.0)],
-        Sound::Skip => {
-            const SKIPS: [(f32, f32, f32); 5] = [
-                (TOUCHES[0], 940.0, 0.9),
-                (TOUCHES[1], 1080.0, 0.62),
-                (TOUCHES[2], 1210.0, 0.42),
-                (TOUCHES[3], 1330.0, 0.27),
-                (TOUCHES[4], 1420.0, 0.16),
-            ];
-            &SKIPS
-        }
-        Sound::Back => &[(0.0, 1080.0, 0.8), (0.09, 860.0, 0.7)],
-        Sound::On => &[(0.0, 1480.0, 0.55)],
-        Sound::Off => &[(0.0, 1180.0, 0.5)],
-        Sound::Added => &[(0.0, 1040.0, 0.7), (0.10, 1560.0, 0.6)],
-        Sound::Open => &[(0.0, 620.0, 0.7), (0.07, 930.0, 0.4)],
-        Sound::Close => &[(0.0, 930.0, 0.4), (0.07, 620.0, 0.6)],
+        Sound::Play => &[(0.0, 470.0, 560.0, 1.0)],
+        Sound::Pause => &[(0.0, 560.0, 450.0, 0.9)],
+        Sound::Next => &[(0.0, 540.0, 610.0, 0.85)],
+        Sound::Back => &[(0.0, 540.0, 470.0, 0.85)],
+        Sound::On => &[(0.0, 600.0, 640.0, 0.6)],
+        Sound::Off => &[(0.0, 520.0, 480.0, 0.55)],
+        Sound::Added => &[(0.0, 520.0, 520.0, 0.65), (0.085, 780.0, 780.0, 0.6)],
     }
 }
 
-/// The tones a small stone and a glass give off together: how high compared to
-/// the main one, how strong, and how long in seconds until they are a third.
-const TONES: [(f32, f32, f32); 5] =
-    [(1.0, 0.50, 0.075), (2.32, 0.26, 0.040), (4.1, 0.09, 0.018), (0.42, 0.42, 0.028), (6.7, 0.05, 0.007)];
+/// How long a tap takes to swell, and to fade to a third, in seconds. Longer ones
+/// ring, and only a single tone does not sound like glass or metal.
+const SWELL: f32 = 0.004;
+const FADE: f32 = 0.017;
+/// Until nothing of a tap is left.
+const TAP: f32 = 0.11;
 
 /// The samples of a sound, one channel, not louder than `PEAK`.
 pub fn samples(sound: Sound) -> Vec<f32> {
-    let touches = touches(sound);
-    let length = touches.last().map_or(0.0, |t| t.0) + 0.42;
+    let taps = taps(sound);
+    let length = taps.last().map_or(0.0, |t| t.0) + TAP;
     let mut samples = vec![0f32; (length * RATE as f32) as usize];
-    for (start, pitch, strength) in touches {
-        let first = (start * RATE as f32) as usize;
-        for (i, sample) in samples[first..].iter_mut().enumerate() {
+    for (start, from, to, strength) in taps {
+        let mut turn = 0.0;
+        for (i, sample) in samples[(start * RATE as f32) as usize..].iter_mut().enumerate() {
             let t = i as f32 / RATE as f32;
-            // Struck harder, a tone starts a little higher and comes down.
-            let bend = 0.03 * (-t / 0.012).exp();
-            let tones = TONES.iter().map(|(height, share, fade)| {
-                let phase = std::f32::consts::TAU * pitch * height * (t + bend * 0.012);
-                phase.sin() * share * (-t / fade).exp()
-            });
-            // Not from silence to full strength at once, which clicks.
-            *sample += tones.sum::<f32>() * strength * (t / 0.0012).min(1.0);
+            turn += (to + (from - to) * (-t / 0.012).exp()) / RATE as f32;
+            let tone = (turn * std::f32::consts::TAU).sin();
+            // A little of the octave below gives it a body.
+            let body = (turn * std::f32::consts::PI).sin() * 0.35;
+            let swell = (t / SWELL).min(1.0);
+            let loud = swell * swell * (3.0 - 2.0 * swell) * (-t / FADE).exp();
+            let end = ((TAP - t) / 0.02).clamp(0.0, 1.0);
+            *sample += (tone + body) * loud * end * strength;
         }
     }
-    let end = samples.len();
-    let fade = (0.02 * RATE as f32) as usize;
-    for (i, sample) in samples[end - fade..].iter_mut().enumerate() {
-        *sample *= 1.0 - (i + 1) as f32 / fade as f32;
-    }
     let peak = samples.iter().fold(0f32, |peak, s| peak.max(s.abs())).max(1e-6);
-    let strongest = touches.iter().fold(0f32, |most, t| most.max(t.2));
+    let strongest = taps.iter().fold(0f32, |most, t| most.max(t.3));
     samples.iter_mut().for_each(|s| *s *= PEAK * strongest / peak);
     samples
 }
@@ -143,17 +126,7 @@ pub fn run(orders: Receiver<Order>, choice: Arc<Choice>) {
 mod tests {
     use super::*;
 
-    const ALL: [Sound; 9] = [
-        Sound::Play,
-        Sound::Pause,
-        Sound::Skip,
-        Sound::Back,
-        Sound::On,
-        Sound::Off,
-        Sound::Added,
-        Sound::Open,
-        Sound::Close,
-    ];
+    const ALL: [Sound; 7] = [Sound::Play, Sound::Pause, Sound::Next, Sound::Back, Sound::On, Sound::Off, Sound::Added];
 
     #[test]
     fn sounds_are_quiet_short_and_start_and_end_in_silence() {
@@ -165,6 +138,22 @@ mod tests {
             assert!(samples[0].abs() < 1e-3 && samples[samples.len() - 1].abs() < 1e-3, "{sound:?}");
             let jump = samples.windows(2).fold(0f32, |most, w| most.max((w[1] - w[0]).abs()));
             assert!(jump < PEAK * 0.9, "{sound:?} clicks: {jump}");
+        }
+    }
+
+    /// Bright tones and long ones made the first sounds of Pebble feel like glass.
+    #[test]
+    fn nothing_rings() {
+        for sound in ALL {
+            let samples = samples(sound);
+            let last = (taps(sound).last().unwrap().0 * RATE as f32) as usize;
+            let loudest = |part: &[f32]| part.iter().fold(0f32, |peak, s| peak.max(s.abs()));
+            assert!(loudest(&samples[last + RATE as usize / 14..]) < loudest(&samples) * 0.03, "{sound:?} rings");
+            // The change from sample to sample tells how bright a sound is.
+            let power = |values: &mut dyn Iterator<Item = f32>| values.map(|v| v * v).sum::<f32>();
+            let change = power(&mut samples.windows(2).map(|w| w[1] - w[0]));
+            let pitch = (change / power(&mut samples.iter().copied())).sqrt() * RATE as f32 / std::f32::consts::TAU;
+            assert!(pitch < 900.0, "{sound:?} is bright: {pitch} Hz");
         }
     }
 

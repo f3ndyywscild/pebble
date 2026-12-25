@@ -19,9 +19,8 @@ lyrics on Windows, to lrclib.net.
   saved albums, and a sleep timer (at the top of the queue and in the tray)
 - On Windows the media keys of keyboards and headphones work, and the song shows up
   in the media controls of Windows
-- On Windows the background is water: clicks and new songs send out ripples, and
-  **Next** skips a pebble over it. Every song you hear to its end drops a pebble in
-  the color of its cover into your **pebble jar**
+- On Windows a **pebble jar**: every song you hear to its end drops in a pebble in
+  the color of its cover
 - On Windows quiet sounds for the buttons, which the tray menu can switch off
 - On Windows a choice of where to play (the button beside the volume): speakers,
   headphones, or Spotify on another device, which Pebble then controls
