@@ -2,6 +2,7 @@
 
 mod api;
 mod auth;
+mod chime;
 mod covers;
 mod engine;
 mod files;
@@ -9,13 +10,16 @@ mod glass;
 mod hopes;
 mod instance;
 mod jukebox;
+mod light;
 mod lyrics;
+mod orb;
 mod outputs;
 mod remote;
 mod soloist;
 mod store;
 
 use api::{Api, ApiError, Artist, Header, Item, Playlist, Start, Track};
+use chime::Sound;
 use covers::{Cache, Cover, Loader};
 use engine::{Engine, Notice, DEVICE_NAME};
 use hopes::{Hope, Hopes};
@@ -38,11 +42,12 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use winit::platform::windows::{CornerPreference, WindowExtWindows};
 
 slint::include_modules!();
 
-/// Covers are drawn at 60 px; this leaves room for high-DPI screens.
-const COVER_SIZE: u32 = 120;
+/// Covers are drawn at 68 px; this leaves room for high-DPI screens.
+const COVER_SIZE: u32 = 136;
 /// Drawn sizes of the covers in and above lists, before screen scaling.
 const ROW_COVER: f32 = 44.0;
 const LIST_COVER: f32 = 104.0;
@@ -65,11 +70,16 @@ const DEVICES_LIMIT: Duration = Duration::from_millis(1500);
 const RESTART_LIMIT: Duration = Duration::from_secs(20);
 /// How long one player gets to fall silent before the other one starts.
 const SILENCE_LIMIT: Duration = Duration::from_secs(4);
+/// A song from Spotify that is heard within this time was started by Pebble, in
+/// milliseconds.
+const LATE_START: u64 = 8000;
 /// A song has to stay for so long before its lyrics are looked for.
 const LYRICS_DELAY: Duration = Duration::from_millis(250);
 /// Lines start to light up a little early, so that they are bright when they are
 /// sung. It also makes up for players that jump to a line not quite exactly.
 const LYRICS_LEAD: u64 = 250;
+/// The light starts with the voice, but takes a moment to be seen.
+const LIGHT_LEAD: u64 = 90;
 
 fn main() -> Result<(), slint::PlatformError> {
     // Not in AppData: programs started by packaged apps see a private copy of it.
@@ -92,7 +102,7 @@ fn main() -> Result<(), slint::PlatformError> {
             window.global::<Theme>().set_light(light);
             paint_backdrop(&window, false);
             show_accents(&window, false);
-            match_title_bar(&window);
+            dress_window(&window);
             if let Ok(before) = before {
                 let from = from.to_physical(window.window().scale_factor());
                 OLD_THEME.set(Some((before, [from.x as f32, from.y as f32])));
@@ -136,6 +146,18 @@ fn main() -> Result<(), slint::PlatformError> {
     let (large_covers, large_cover_queue) = channel();
     let (lyrics_wanted, lyrics_queue) = channel();
     let output = Arc::new(Choice::load(root.join("sound_output.txt")));
+    let (chimes, chime_queue) = channel();
+    let sounds_file = root.join("button_sounds.txt");
+    let sounds = Arc::new(AtomicBool::new(!std::fs::read_to_string(&sounds_file).is_ok_and(|t| t.trim() == "off")));
+    tray.set_sounds(sounds.load(SeqCst));
+    tray.on_sounds_changed({
+        let (tray, sounds) = (tray.as_weak(), sounds.clone());
+        move || {
+            let on = tray.unwrap().get_sounds();
+            sounds.store(on, SeqCst);
+            let _ = std::fs::write(&sounds_file, if on { "on" } else { "off" });
+        }
+    });
     let app = App {
         window: window.as_weak(),
         tray: tray.as_weak(),
@@ -175,7 +197,14 @@ fn main() -> Result<(), slint::PlatformError> {
         lyrics: Arc::new(lyrics::Finder::new()),
         output,
         output_change: Arc::default(),
+        chimes,
+        sounds,
+        spotify_start: Arc::default(),
     };
+    {
+        let choice = app.output.clone();
+        app.background(move |_| chime::run(chime_queue, choice));
+    }
     app.background(move |app| load_current_cover(cover_queue, &app));
     app.background(move |app| load_large_cover(large_cover_queue, &app));
     app.background(move |app| load_lyrics(lyrics_queue, &app));
@@ -199,7 +228,7 @@ fn main() -> Result<(), slint::PlatformError> {
     }
     window.show()?;
     paint_backdrop(&window, false);
-    match_title_bar(&window);
+    dress_window(&window);
     if tray.show().is_err() {
         // Nothing would be left on screen, so closing the window ends Pebble.
         window.window().on_close_requested(|| {
@@ -293,6 +322,12 @@ struct App {
     output: Arc<Choice>,
     /// Held while the players move to another output.
     output_change: Arc<Mutex<()>>,
+    chimes: Sender<chime::Order>,
+    /// The buttons make sounds.
+    sounds: Arc<AtomicBool>,
+    /// When a song was last sent to Spotify on this computer that has not been
+    /// heard yet, in Unix ms.
+    spotify_start: Arc<AtomicU64>,
 }
 
 impl App {
@@ -304,6 +339,15 @@ impl App {
     fn background(&self, work: impl FnOnce(App) + Send + 'static) {
         let app = self.clone();
         std::thread::spawn(move || work(app));
+    }
+
+    /// Makes the sound of a button. A hidden window makes none.
+    fn chime(&self, sound: Sound) {
+        let shown = self.window.upgrade().is_some_and(|w| w.get_shown());
+        if shown && self.sounds.load(SeqCst) {
+            let volume = f32::from(self.current().volume) / 100.0;
+            let _ = self.chimes.send(chime::Order::Play(sound, volume));
+        }
     }
 
     fn message(&self, text: String) {
@@ -487,7 +531,13 @@ impl App {
             let old = std::mem::replace(&mut *app.state.lock().unwrap(), new.clone());
             // Started from another device, or later than expected.
             if new.audible() && !old.audible() {
-                app.take_over();
+                let late = now_ms() < app.spotify_start.swap(0, SeqCst) + LATE_START;
+                if late && app.controls() == Controls::Files {
+                    // The user chose a file while Spotify was still starting a song.
+                    let _ = app.commands.send(Command::Pause);
+                } else {
+                    app.take_over();
+                }
             }
             if new.logged_in && !app.engine.is_paired() {
                 app.engine.mark_paired();
@@ -659,6 +709,15 @@ impl App {
         self.refresh();
     }
 
+    /// Pauses Spotify on this computer. False if it goes on.
+    fn silence_spotify(&self) -> bool {
+        if self.state.lock().unwrap().audible() {
+            let _ = self.commands.send(Command::Pause);
+            return wait_until(SILENCE_LIMIT, || !self.state.lock().unwrap().audible());
+        }
+        true
+    }
+
     /// Plays the user's files once Spotify is silent.
     fn play_files(&self, first: Option<&str>, shuffle: bool) {
         let tracks: Vec<Track> = self.files.lock().unwrap().iter().map(|e| e.track.clone()).collect();
@@ -670,12 +729,9 @@ impl App {
         let ticket = self.latest_play.fetch_add(1, SeqCst) + 1;
         let turn = self.hope(Hope::Start(first.map(|i| tracks[i].uri.clone()).unwrap_or_default()));
         self.background(move |app| {
-            if app.state.lock().unwrap().audible() {
-                let _ = app.commands.send(Command::Pause);
-                if !wait_until(SILENCE_LIMIT, || !app.state.lock().unwrap().audible()) {
-                    app.give_up();
-                    return app.message("Spotify does not stop. Pause it first.".into());
-                }
+            if !app.silence_spotify() {
+                app.give_up();
+                return app.message("Spotify does not stop. Pause it first.".into());
             }
             if let Controls::Remote(device) = app.controls() {
                 // Even if it seems paused: someone may just have started it.
@@ -782,7 +838,12 @@ impl App {
         let weak = self.window.clone();
         window.on_repaint(move || paint_backdrop(&weak.unwrap(), false));
         let weak = self.window.clone();
-        window.on_repaint_softly(move || paint_backdrop(&weak.unwrap(), true));
+        let app = self.clone();
+        window.on_repaint_softly(move || {
+            let window = weak.unwrap();
+            paint_backdrop(&window, true);
+            app.chime(if window.get_now_open() { Sound::Open } else { Sound::Close });
+        });
 
         let app = self.clone();
         window.on_play_song(move |index| {
@@ -797,6 +858,7 @@ impl App {
                 }
                 RowKind::Heading => return,
             }
+            app.chime(Sound::Play);
             if window.get_list_kind() == ListKind::Files {
                 return app.play_files(Some(&song.uri), false);
             }
@@ -818,6 +880,7 @@ impl App {
         let app = self.clone();
         window.on_play_all(move |shuffle| {
             let Some(window) = app.window.upgrade() else { return };
+            app.chime(Sound::Play);
             if window.get_list_kind() == ListKind::Files {
                 return app.play_files(None, shuffle);
             }
@@ -1051,6 +1114,8 @@ impl App {
                 return app.report(e);
             }
             app.done(if remove { "Removed from Liked songs".into() } else { format!("Added to {name}") });
+            let chimes = app.clone();
+            app.ui(move |_| chimes.chime(if remove { Sound::Off } else { Sound::Added }));
             let open = app.history.lock().unwrap().last().cloned();
             match open {
                 Some(Source::Liked) if remove => app.ui(move |w| remove_song(&w, &uri)),
@@ -1255,6 +1320,7 @@ impl App {
         if shuffle {
             let _ = self.commands.send(Command::Shuffle(true));
         }
+        self.spotify_start.store(now_ms(), SeqCst);
         match self.api.play(&device, start) {
             // The player came back with another address.
             Err(ApiError::NotFound) => self.api.play(&find()?, start)?,
@@ -1330,6 +1396,7 @@ impl App {
                     app.message(format!("Could not remember this sound output: {e}"));
                 }
                 let _ = app.orders.send(Order::Reopen);
+                let _ = app.chimes.send(chime::Order::Reopen);
                 app.restart_player();
             }
             if matches!(app.controls(), Controls::Remote(_)) {
@@ -1445,11 +1512,18 @@ impl App {
             let app = self.clone();
             move || {
                 let command = make(&app.current());
+                app.chime(match command {
+                    Command::Next => Sound::Skip,
+                    Command::Previous => Sound::Back,
+                    Command::Shuffle(false) | Command::Repeat(Repeat::Off) => Sound::Off,
+                    _ => Sound::On,
+                });
                 app.command(command);
             }
         };
         let app = self.clone();
         window.on_toggle_play(move || {
+            app.chime(if app.current().playing { Sound::Pause } else { Sound::Play });
             if app.current().playing {
                 return app.command(Command::Pause);
             }
@@ -1520,6 +1594,32 @@ impl App {
         });
 
         let app = self.clone();
+        window.on_approached(move || {
+            if app.sounds.load(SeqCst) {
+                let _ = app.chimes.send(chime::Order::GetReady);
+            }
+        });
+
+        window
+            .global::<Painter>()
+            .on_sing(|text, sung, bright, dim, light| light::paint(&text, sung, bright, dim, light));
+        window.global::<Painter>().on_orb(|look, size| {
+            let color = look.color;
+            Image::from_rgba8_premultiplied(orb::paint(
+                &orb::Orb {
+                    color: [color.red(), color.green(), color.blue()],
+                    paused_sign: look.paused_sign,
+                    press: look.press,
+                    lit: look.lit,
+                    light: [look.light_x, look.light_y],
+                    ring: look.ring,
+                    wait: (look.wait >= 0.0).then_some(look.wait),
+                },
+                size.clamp(0, 1000) as u32,
+            ))
+        });
+
+        let app = self.clone();
         window.on_tick(move || {
             let window = app.window.unwrap();
             let state = app.current();
@@ -1579,7 +1679,7 @@ fn reveal(window: MainWindow) {
     window.invoke_tick();
     window.invoke_view_changed();
     paint_backdrop(&window, false);
-    match_title_bar(&window);
+    dress_window(&window);
     with_system_window(&window, |w| w.focus_window());
 }
 
@@ -1602,13 +1702,18 @@ thread_local! {
     static OLD_THEME: RefCell<Option<(SharedPixelBuffer<Rgba8Pixel>, [f32; 2])>> = const { RefCell::new(None) };
 }
 
-/// Windows draws the title bar itself and has to be told the theme.
-fn match_title_bar(window: &MainWindow) {
+/// The window has no frame, but Windows still gives it round corners, a shadow
+/// and a thin edge, which follows the theme.
+fn dress_window(window: &MainWindow) {
     let theme = match window.global::<Theme>().get_light() {
         true => winit::window::Theme::Light,
         false => winit::window::Theme::Dark,
     };
-    with_system_window(window, move |w| w.set_theme(Some(theme)));
+    with_system_window(window, move |w| {
+        w.set_theme(Some(theme));
+        w.set_undecorated_shadow(true);
+        w.set_corner_preference(CornerPreference::Round);
+    });
 }
 
 /// Covers and which rows hold them. Lives on the window's thread.
@@ -1645,6 +1750,7 @@ fn paint_backdrop(window: &MainWindow, blend: bool) {
     }
     let size = window.window().size();
     let scale = window.window().scale_factor();
+    window.set_scale(scale);
     let place = |pane: Pane| glass::Pane {
         x: pane.x * scale,
         y: pane.y * scale,
@@ -1705,8 +1811,8 @@ fn paint_backdrop(window: &MainWindow, blend: bool) {
 fn show_accents(window: &MainWindow, softly: bool) {
     let light = window.global::<Theme>().get_light();
     let accents = GALLERY.with_borrow(|g| g.backdrop.accents(light));
-    let [accent, text, glass] = accents.map(|[r, g, b]| Color::from_rgb_u8(r, g, b));
-    window.invoke_tint(accent, text, glass, softly);
+    let [accent, text, glass, orb] = accents.map(|[r, g, b]| Color::from_rgb_u8(r, g, b));
+    window.invoke_tint(accent, text, glass, orb, softly);
 }
 
 /// Puts the new cover into the large view, over the last one.
@@ -1984,20 +2090,37 @@ fn show_lyrics(window: &MainWindow, lyrics: Lyrics, note: &str) {
     window.set_lyrics_online(lyrics.online);
     window.set_lyrics_failed(false);
     window.set_lyrics_note(note.into());
-    let lines = lyrics.lines.into_iter();
-    let lines = lines.map(|l| LyricLine { at: l.at_ms.min(i32::MAX as u64) as i32, text: l.text.into() });
+    window.set_lyrics_sung(0.0);
+    let song = light::Song::new(lyrics.lines, lyrics.synced);
+    let lines = song.lines().iter();
+    let lines = lines.map(|l| LyricLine { at: l.at_ms.min(i32::MAX as u64) as i32, text: l.text.as_str().into() });
     window.set_lyrics(Rc::new(VecModel::from_iter(lines)).into());
+    SONG.set(song);
     window.set_lyrics_number(window.get_lyrics_number().wrapping_add(1));
 }
 
-/// Lights the line that is sung now.
+thread_local! {
+    /// The lyrics on the screen.
+    static SONG: RefCell<light::Song> = RefCell::default();
+}
+
+/// Lights the line that is sung now, as far as it has been sung.
 fn show_line(window: &MainWindow, state: &State) {
     if !window.get_lyrics_synced() {
         return;
     }
-    let position = state.position_now(now_ms()) + LYRICS_LEAD;
-    let line = lyrics::current(window.get_lyrics().iter().map(|l| l.at as u64), position);
-    window.set_lyrics_line(line.map_or(-1, |l| l as i32));
+    let position = state.position_now(now_ms());
+    let (line, sung) = SONG.with_borrow(|song| {
+        let line = lyrics::current(song.lines().iter().map(|l| l.at_ms), position + LYRICS_LEAD);
+        (line, line.map_or(0.0, |l| song.sung(l, position + LIGHT_LEAD)))
+    });
+    let line = line.map_or(-1, |l| l as i32);
+    // The player corrects its position now and then; the light does not flicker.
+    let back = window.get_lyrics_sung() - sung;
+    if line != window.get_lyrics_line() || !(0.0..3.0).contains(&back) {
+        window.set_lyrics_line(line);
+        window.set_lyrics_sung(sung);
+    }
 }
 
 fn show_position(window: &MainWindow, state: &State) {
@@ -2034,7 +2157,9 @@ fn load_current_cover(queue: Receiver<String>, app: &App) {
             GALLERY.with_borrow_mut(|g| g.backdrop = backdrop);
             paint_backdrop(&window, true);
             show_accents(&window, true);
+            window.set_last_cover(window.get_cover());
             window.set_cover(pixels.map(Image::from_rgb8).unwrap_or_default());
+            window.invoke_freshen_cover();
         });
     }
 }

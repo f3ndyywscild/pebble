@@ -36,6 +36,9 @@ pub struct Line {
     pub at_ms: u64,
     /// Empty where nobody sings.
     pub text: String,
+    /// When a word is sung, and how many letters stand before it. Few songs
+    /// have this.
+    pub words: Vec<(u64, usize)>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -89,16 +92,25 @@ pub fn parse(text: &str) -> Lyrics {
             }
             rest = after.trim_start();
         }
-        let text: String = without_word_times(rest).trim().chars().take(MAX_LINE).collect();
+        let (text, mut words) = word_times(rest.trim());
+        let text: String = text.trim_end().chars().take(MAX_LINE).collect();
+        // In a line that is sung again, they only fit the first time.
+        if times.len() != 1 || !words.is_sorted() {
+            words.clear();
+        }
         if times.is_empty() {
             // One empty line between verses is enough.
             let gap = text.is_empty() && plain.last().is_none_or(|l| l.text.is_empty());
             if !(gap || note && text.is_empty()) {
-                plain.push(Line { at_ms: 0, text });
+                plain.push(Line { text, ..Line::default() });
             }
         } else {
             let room = MAX_LINES - timed.len();
-            timed.extend(times.into_iter().take(room).map(|at_ms| Line { at_ms, text: text.clone() }));
+            timed.extend(times.into_iter().take(room).map(|at_ms| Line {
+                at_ms,
+                text: text.clone(),
+                words: words.clone(),
+            }));
         }
     }
     timed.sort_by_key(|l| l.at_ms);
@@ -110,7 +122,9 @@ pub fn parse(text: &str) -> Lyrics {
     if synced {
         for line in &mut lines {
             // A positive offset means that the words come sooner.
-            line.at_ms = line.at_ms.saturating_add_signed(offset.saturating_neg());
+            for at in std::iter::once(&mut line.at_ms).chain(line.words.iter_mut().map(|w| &mut w.0)) {
+                *at = at.saturating_add_signed(offset.saturating_neg());
+            }
         }
     } else {
         while lines.last().is_some_and(|l| l.text.is_empty()) {
@@ -132,20 +146,25 @@ fn time(text: &str) -> Option<u64> {
     Some((number(minutes)? * 60 + number(seconds)?) * 1000 + number(&format!("{fraction:0<3}"))?)
 }
 
-/// Some lines also say when each word is sung: <01:23.45>.
-fn without_word_times(line: &str) -> String {
+/// Some lines also say when each word is sung: <01:23.45>. Returns the text
+/// without that, and the times with the number of letters before them.
+fn word_times(line: &str) -> (String, Vec<(u64, usize)>) {
     let mut parts = line.split('<');
     let mut text = parts.next().unwrap_or_default().to_owned();
+    let mut words = Vec::new();
     for part in parts {
-        match part.split_once('>') {
-            Some((inside, after)) if time(inside).is_some() => text.push_str(after),
-            _ => {
+        match part.split_once('>').and_then(|(inside, after)| Some((time(inside)?, after))) {
+            Some((at, after)) => {
+                words.push((at, text.chars().count()));
+                text.push_str(if text.is_empty() { after.trim_start() } else { after });
+            }
+            None => {
                 text.push('<');
                 text.push_str(part);
             }
         }
     }
-    text
+    (text, words)
 }
 
 /// The line that is sung at this time.
@@ -388,6 +407,19 @@ mod tests {
         let odd = format!("[offset:{}]\n[00:01.00]a\n[00:02.00]b", i64::MIN);
         assert!(parse(&odd).synced);
         assert_eq!(lines(&parse("[offset:-500]\n[00:01.00]a\n[00:02.00]b")), [(1500, "a"), (2500, "b")]);
+    }
+
+    #[test]
+    fn reads_the_times_of_words() {
+        let words = |text| parse(text).lines[0].words.clone();
+        let line = "[00:01.00] <00:01.00> \u{416}\u{430} <00:01.50>two <00:02.00>\n[00:03.00]b";
+        assert_eq!(words(line), [(1000, 0), (1500, 3), (2000, 7)]);
+        assert_eq!(parse(line).lines[0].text, "\u{416}\u{430} two");
+        // An offset moves them as well.
+        assert_eq!(words("[offset:-500]\n[00:01.00]<00:01.00>a <00:01.20>b\n[00:03.00]c"), [(1500, 0), (1700, 2)]);
+        // Times that go back, or that belong to another line, say nothing.
+        assert_eq!(words("[00:01.00]<00:02.00>a <00:01.00>b\n[00:03.00]c"), []);
+        assert_eq!(words("[00:01.00][00:09.00]<00:01.00>a <00:02.00>b"), []);
     }
 
     #[test]

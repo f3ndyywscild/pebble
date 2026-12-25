@@ -19,6 +19,7 @@ export component NowPlaying inherits Rectangle {
     in property <int> lyrics-number;
     in property <bool> lyrics-synced;
     in property <int> lyrics-line;
+    in property <float> lyrics-sung;
     in property <string> lyrics-note;
     in property <bool> lyrics-failed;
     in property <string> lyrics-origin;
@@ -94,6 +95,7 @@ export component NowPlaying inherits Rectangle {
         number: root.lyrics-number;
         synced: root.lyrics-synced;
         current: root.lyrics-line;
+        sung: root.lyrics-sung;
         note: root.lyrics-note;
         failed: root.lyrics-failed;
         ready: root.ready;
@@ -117,7 +119,7 @@ export component FlyingCover inherits Rectangle {
     accessible-label: "Back to the list";
     accessible-action-default => { root.clicked(); }
 
-    border-radius: 12px + 10px * root.way;
+    border-radius: 14px + 8px * root.way;
     background: Theme.background;
     drop-shadow-color: Theme.light ? #17151c59 : #0000008c;
     drop-shadow-blur: 36px * root.way;

@@ -2,7 +2,9 @@ import { ListView, Palette } from "std-widgets.slint";
 import { Bar, Cover, Field, IconButton, Link as TextLink, Option, People, Person, Row, TextButton, Theme } from "widgets.slint";
 import { LyricLine, LyricsView } from "lyrics.slint";
 import { FlyingCover, NowPlaying } from "now.slint";
-export { Theme }
+import { TitleBar } from "frame.slint";
+import { OrbLook, Painter, PlayButton } from "play.slint";
+export { OrbLook, Painter, Theme }
 
 // A place in the window; the radius is for its corners.
 export struct Pane {
@@ -224,6 +226,11 @@ component PlayerBar inherits Rectangle {
     callback add(Point);
     in property <image> cover;
     in property <bool> has-cover;
+    // The cover of the song before, under the new one while that appears.
+    in property <image> last-cover;
+    in property <float> cover-fresh: 1;
+    in property <float> scale: 1;
+    in property <bool> waiting;
     in property <bool> playing;
     in property <bool> shuffle;
     in property <int> repeat;
@@ -246,6 +253,26 @@ component PlayerBar inherits Rectangle {
     callback seek(float);
     callback change-volume(float);
     callback toggle-mute();
+    // The pointer came closer, so something may be clicked soon.
+    callback approached();
+
+    // Lies below everything else, so it takes no clicks away.
+    near := TouchArea {
+        property <bool> here: self.has-hover;
+        changed here => { if (self.here) { root.approached(); } }
+    }
+
+    // The words about a new song come up from below.
+    property <string> seen-title: root.track-title;
+    property <bool> coming;
+    property <float> here: 1;
+    animate here { duration: 380ms; easing: cubic-bezier(0.2, 0, 0, 1); enabled: root.coming; }
+    changed seen-title => {
+        root.coming = false;
+        root.here = 0;
+        root.coming = true;
+        root.here = 1;
+    }
 
     HorizontalLayout {
         padding: 10px;
@@ -253,13 +280,20 @@ component PlayerBar inherits Rectangle {
         spacing: 16px;
 
         HorizontalLayout {
-            width: 262px;
+            width: 270px;
             spacing: 12px;
             property <bool> on-spotify: root.track-uri != "" && !root.is-file;
-            Cover {
-                width: 60px;
-                height: 60px;
-                border-radius: 12px;
+            Rectangle {
+                width: 68px;
+                height: 68px;
+                if root.cover-fresh < 1: Cover {
+                    border-radius: 14px;
+                    source: root.last-cover;
+                    loaded: root.last-cover.width > 0;
+                }
+                Cover {
+                border-radius: 14px;
+                opacity: root.cover-fresh;
                 source: root.cover;
                 loaded: root.has-cover;
                 badge: cover-touch.has-hover ? (root.now-open ? "\u{e70d}" : "\u{e70e}") : "";
@@ -271,11 +305,15 @@ component PlayerBar inherits Rectangle {
                     clicked => { root.toggle-now(); }
                     Tooltip { text: root.now-open ? @markdown("Back to the list") : @markdown("Show this song large"); }
                 }
+                }
             }
             VerticalLayout {
                 alignment: center;
                 spacing: 2px;
                 horizontal-stretch: 1;
+                opacity: root.here;
+                // Half of this, as the text is in the middle.
+                padding-top: 16px * (1 - root.here);
                 if parent.on-spotify: HorizontalLayout {
                     alignment: start;
                     TextLink {
@@ -322,11 +360,11 @@ component PlayerBar inherits Rectangle {
                 spacing: 6px;
                 VerticalLayout { alignment: center; IconButton { icon: "\u{e8b1}"; label: "Shuffle"; active: root.shuffle; enabled: root.ready; clicked => { root.toggle-shuffle(); } } }
                 VerticalLayout { alignment: center; IconButton { icon: "\u{f8ac}"; label: "Previous"; enabled: root.ready; clicked => { root.previous(); } } }
-                IconButton {
-                    icon: root.playing ? "\u{f8ae}" : "\u{f5b0}";
-                    label: root.playing ? "Pause" : "Play";
-                    primary: true;
+                PlayButton {
+                    playing: root.playing;
+                    waiting: root.waiting;
                     enabled: root.ready;
+                    scale: root.scale;
                     clicked => { root.toggle-play(); }
                 }
                 VerticalLayout { alignment: center; IconButton { icon: "\u{f8ad}"; label: "Next"; enabled: root.ready; clicked => { root.next(); } } }
@@ -380,10 +418,16 @@ component PlayerBar inherits Rectangle {
                         close-policy: close-on-click-outside;
                         // Above the bar, in line with its right end.
                         x: 186px - self.width;
-                        y: -self.height - 32px;
+                        y: -self.height - 36px;
                         width: 340px;
                         height: min(root.outputs.length, 9) * 38px + 12px;
                         Rectangle {
+                            // Appears softly, a little below its place.
+                            property <float> here;
+                            init => { self.here = 1; }
+                            animate here { duration: 160ms; easing: cubic-bezier(0.2, 0, 0, 1); }
+                            y: (1 - self.here) * 10px;
+                            opacity: self.here;
                             border-radius: 14px;
                             border-width: 1px;
                             border-color: Theme.track;
@@ -435,6 +479,8 @@ export component Tray inherits SystemTrayIcon {
     in property <bool> playing;
     in property <bool> ready;
     in property <string> song;
+    in-out property <bool> sounds: true;
+    callback sounds-changed();
     callback open();
     callback toggle-play();
     callback next();
@@ -451,6 +497,7 @@ export component Tray inherits SystemTrayIcon {
         MenuItem { title: root.playing ? "Pause" : "Play"; enabled: root.ready; activated => { root.toggle-play(); } }
         MenuItem { title: "Next song"; enabled: root.ready; activated => { root.next(); } }
         MenuSeparator { }
+        MenuItem { title: "Button sounds"; checkable: true; checked <=> root.sounds; activated => { root.sounds-changed(); } }
         MenuItem { title: "Sign out..."; activated => { root.sign-out(); } }
         MenuItem { title: "Quit"; activated => { root.quit(); } }
     }
@@ -476,16 +523,19 @@ export component MainWindow inherits Window {
     property <color> accent: Theme.accent;
     property <color> accent-text: Theme.accent-text;
     property <color> accent-glass: Theme.accent-glass;
+    property <color> orb: Theme.orb;
     property <bool> softly;
-    animate accent, accent-text, accent-glass { duration: 500ms; easing: ease-in-out; enabled: root.softly; }
+    animate accent, accent-text, accent-glass, orb { duration: 500ms; easing: ease-in-out; enabled: root.softly; }
     changed accent => { Theme.accent = root.accent; }
     changed accent-text => { Theme.accent-text = root.accent-text; }
     changed accent-glass => { Theme.accent-glass = root.accent-glass; }
-    public function tint(accent: color, text: color, glass: color, softly: bool) {
+    changed orb => { Theme.orb = root.orb; }
+    public function tint(accent: color, text: color, glass: color, orb: color, softly: bool) {
         root.softly = softly;
         root.accent = accent;
         root.accent-text = text;
         root.accent-glass = glass;
+        root.orb = orb;
     }
 
     // The large view of the current song, in place of the lists.
@@ -499,12 +549,12 @@ export component MainWindow inherits Window {
     callback repaint-softly();
     // Something about the current song came into sight, or went out of it.
     callback song-view-changed();
-    property <length> now-height: root.lists-bottom - root.gap;
+    property <length> now-height: root.lists-bottom - root.top;
     property <length> now-side: round(min(root.now-height - 56px, root.width * 0.42, 640px) / 1px) * 1px;
     property <length> now-text-width: min(root.width - root.now-side - 132px, 760px);
     property <length> now-left: round((root.width - root.now-side - 48px - root.now-text-width) / 2px) * 1px;
     property <length> now-text-left: root.now-left + root.now-side + 48px;
-    out property <Pane> now-cover: { x: root.now-left, y: root.gap + (root.now-height - root.now-side) / 2, width: root.now-side, height: root.now-side, radius: 22px };
+    out property <Pane> now-cover: { x: root.now-left, y: root.top + (root.now-height - root.now-side) / 2, width: root.now-side, height: root.now-side, radius: 22px };
     in property <image> large-cover;
     in property <bool> has-large-cover;
     in property <image> last-large-cover;
@@ -523,18 +573,20 @@ export component MainWindow inherits Window {
 
     // Where the glass and the ends of the lists are; src/glass.rs paints them.
     property <length> gap: 10px;
-    property <length> bar-height: 80px;
+    // Below the circles and the title.
+    property <length> top: 36px;
+    property <length> bar-height: 88px;
     property <length> side-width: 250px;
     property <length> lists-bottom: root.height - root.bar-height - 2 * root.gap;
     property <length> songs-left: root.gap + root.side-width + 14px;
-    out property <Pane> sidebar: { x: root.gap, y: root.gap, width: root.side-width, height: root.lists-bottom - root.gap, radius: 22px };
+    out property <Pane> sidebar: { x: root.gap, y: root.top, width: root.side-width, height: root.lists-bottom - root.top, radius: 22px };
     out property <Pane> bar: { x: root.gap, y: root.height - root.gap - root.bar-height, width: root.width - 2 * root.gap, height: root.bar-height, radius: 22px };
     property <length> words-left: root.now-open ? root.now-text-left - 14px : root.songs-left;
     property <length> words-width: root.now-open ? root.now-text-width + 14px : root.width - root.songs-left - root.gap;
     out property <Pane> songs-end: { x: root.words-left, y: root.lists-bottom - 32px, width: root.words-width, height: 32px };
     out property <Pane> playlists-end: { x: root.gap + 8px, y: root.lists-bottom - 40px, width: root.side-width - 16px, height: 32px };
     // Below the header, which is 44px high while the lyrics are open.
-    out property <Pane> lyrics-top: { x: root.words-left, y: root.now-open ? root.gap + root.now-lyrics-top : root.gap + 66px, width: root.words-width, height: 28px };
+    out property <Pane> lyrics-top: { x: root.words-left, y: root.top + (root.now-open ? root.now-lyrics-top : 66px), width: root.words-width, height: 28px };
     // The title is at the top of small windows, and beside that of the cover in large ones.
     property <length> now-title-top: max(14px, (root.now-height - root.now-side) / 2 - 44px);
     property <length> now-lyrics-top: root.now-title-top + 130px;
@@ -612,6 +664,17 @@ export component MainWindow inherits Window {
     in property <string> track-people;
     in property <image> cover;
     in property <bool> has-cover;
+    in property <image> last-cover;
+    property <bool> cover-coming;
+    property <float> cover-fresh: 1;
+    animate cover-fresh { duration: 450ms; easing: ease-in-out; enabled: root.cover-coming; }
+    // Lets the cover in the bar appear over the last one.
+    public function freshen-cover() {
+        root.cover-coming = false;
+        root.cover-fresh = 0;
+        root.cover-coming = true;
+        root.cover-fresh = 1;
+    }
     in property <bool> playing;
     // The player takes a while to do what it was told.
     in property <bool> waiting;
@@ -683,6 +746,8 @@ export component MainWindow inherits Window {
     // The lines have times. The current one is -1 before the first.
     in property <bool> lyrics-synced;
     in property <int> lyrics-line: -1;
+    // How many letters of it have been sung.
+    in property <float> lyrics-sung;
     // They come from lrclib.net, not from the user's file.
     in property <bool> lyrics-online;
     property <string> lyrics-origin: root.lyrics.length == 0 ? "" : (root.lyrics-online ? "From lrclib.net" : "From your file") + (root.lyrics-synced ? "" : ", without times");
@@ -717,15 +782,21 @@ export component MainWindow inherits Window {
     callback choose-output(SoundOutput);
     in-out property <int> menu-opened;
     callback tick();
+    // A sound may follow soon.
+    callback approached();
+    // How many pixels a length of 1px has.
+    in property <float> scale: 1;
 
+    no-frame: true;
+    resize-border-width: root.maximized ? 0px : 6px;
     title: root.playing && root.track-title != "" ? root.track-title + " - Pebble" : "Pebble";
     icon: @image-url("../assets/pebble.png");
     background: Theme.background;
     default-font-family: "Segoe UI Variable Text";
     preferred-width: 940px;
-    preferred-height: 620px;
+    preferred-height: 654px;
     min-width: 760px;
-    min-height: 440px;
+    min-height: 474px;
 
     Timer {
         interval: 500ms;
@@ -733,7 +804,7 @@ export component MainWindow inherits Window {
         triggered => { root.tick(); }
     }
     Timer {
-        interval: 100ms;
+        interval: 33ms;
         running: root.playing && root.shown && root.lyrics-shown && root.lyrics-synced;
         triggered => { root.lyrics-tick(); }
     }
@@ -752,7 +823,7 @@ export component MainWindow inherits Window {
     Timer {
         interval: 150ms;
         // Only while the list is there to see.
-        running: root.beating && !root.still && !root.lyrics-open && root.opened < 1;
+        running: ((root.beating && !root.still) || root.starting != "") && !root.lyrics-open && root.opened < 1;
         triggered => { Theme.beat += 1; }
     }
 
@@ -771,6 +842,12 @@ export component MainWindow inherits Window {
         width: 280px;
         height: min(root.shelves.length, 9) * 38px + 12px;
         Rectangle {
+            // Appears softly, a little below its place.
+            property <float> here;
+            init => { self.here = 1; }
+            animate here { duration: 160ms; easing: cubic-bezier(0.2, 0, 0, 1); }
+            y: (1 - self.here) * 10px;
+            opacity: self.here;
             border-radius: 14px;
             border-width: 1px;
             border-color: Theme.track;
@@ -843,6 +920,7 @@ export component MainWindow inherits Window {
 
         VerticalLayout {
             padding: root.gap;
+            padding-top: root.top;
             spacing: root.gap;
             HorizontalLayout {
                 vertical-stretch: 1;
@@ -995,7 +1073,21 @@ export component MainWindow inherits Window {
                     }
                     Rectangle {
                         vertical-stretch: 1;
+                        // A new list comes up from below.
+                        property <int> list-number: root.list-number;
+                        property <bool> coming;
+                        property <float> here: 1;
+                        animate here { duration: 320ms; easing: cubic-bezier(0.2, 0, 0, 1); enabled: self.coming; }
+                        changed list-number => {
+                            self.coming = false;
+                            self.here = 0;
+                            self.coming = true;
+                            self.here = 1;
+                        }
                         VerticalLayout {
+                            y: 18px * (1 - parent.here);
+                            height: 100%;
+                            opacity: parent.here;
                             // Hidden, not gone: the list stays where it was scrolled to.
                             visible: !root.lyrics-open;
                             if root.songs.length == 0 && !root.loading && root.message == "": Body {
@@ -1040,7 +1132,8 @@ export component MainWindow inherits Window {
                                         album: song.album;
                                         addable: self.is-song && root.list-kind != ListKind.files;
                                         length-text: song.length;
-                                        active: self.is-song && song.uri == root.track-uri;
+                                        active: self.is-song && song.uri == (root.starting != "" ? root.starting : root.track-uri);
+                                        waiting: self.is-song && song.uri == root.starting;
                                         chosen => { root.play-song(i); }
                                         person-chosen(person) => { root.open-artist(i, person); }
                                         album-chosen => { root.open-album(i); }
@@ -1055,6 +1148,7 @@ export component MainWindow inherits Window {
                             number: root.opened < 1 ? root.lyrics-number : -1;
                             synced: root.lyrics-synced;
                             current: root.lyrics-line;
+                            sung: root.lyrics-sung;
                             note: root.lyrics-note;
                             failed: root.lyrics-failed;
                             ready: root.ready;
@@ -1082,6 +1176,11 @@ export component MainWindow inherits Window {
                 add(at) => { root.shelves-at = at; root.show-shelves(root.track-uri); }
                 cover: root.cover;
                 has-cover: root.has-cover;
+                last-cover: root.last-cover;
+                cover-fresh: root.cover-fresh;
+                scale: root.scale;
+                waiting: root.waiting;
+                approached => { root.approached(); }
                 playing: root.playing;
                 shuffle: root.shuffle;
                 repeat: root.repeat;
@@ -1107,7 +1206,7 @@ export component MainWindow inherits Window {
 
         if root.now-visible: NowPlaying {
             x: root.now-text-left;
-            y: root.gap;
+            y: root.top;
             width: root.now-text-width;
             height: root.now-height;
             opacity: root.opened;
@@ -1125,6 +1224,7 @@ export component MainWindow inherits Window {
             lyrics-number: root.lyrics-number;
             lyrics-synced: root.lyrics-synced;
             lyrics-line: root.lyrics-line;
+            lyrics-sung: root.lyrics-sung;
             lyrics-note: root.lyrics-note;
             lyrics-failed: root.lyrics-failed;
             lyrics-origin: root.lyrics-origin;
@@ -1169,7 +1269,7 @@ export component MainWindow inherits Window {
 
         if root.now-visible: IconButton {
             x: 10px;
-            y: 8px;
+            y: root.top;
             size: 30px;
             opacity: root.opened;
             icon: "\u{e70d}";
@@ -1182,7 +1282,7 @@ export component MainWindow inherits Window {
             way: root.opened;
             x: self.bar-x + (root.now-cover.x - self.bar-x) * root.opened;
             y: self.bar-y + (root.now-cover.y - self.bar-y) * root.opened;
-            width: 60px + (root.now-side - 60px) * root.opened;
+            width: 68px + (root.now-side - 68px) * root.opened;
             height: self.width;
             source: root.has-large-cover ? root.large-cover : root.cover;
             loaded: root.has-large-cover || root.has-cover;
@@ -1190,6 +1290,18 @@ export component MainWindow inherits Window {
             fresh: root.fresh;
             clicked => { root.now-open = false; }
         }
+    }
+
+    TitleBar {
+        x: 0;
+        y: 0;
+        width: 100%;
+        height: root.top;
+        title: root.playing && root.track-title != "" ? root.track-title + " - " + root.artist : "Pebble";
+        maximized: root.maximized;
+        close => { root.close(); }
+        minimize => { root.minimized = true; }
+        maximize => { root.maximized = !root.maximized; }
     }
 
     if root.reveal < 1: Image {

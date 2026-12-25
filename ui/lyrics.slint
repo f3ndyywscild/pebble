@@ -1,4 +1,5 @@
 import { TextButton, Theme } from "widgets.slint";
+import { Painter } from "play.slint";
 
 export struct LyricLine {
     // When it is sung, in milliseconds; 0 if nobody knows.
@@ -11,6 +12,14 @@ export struct LyricLine {
 component TimedLine inherits Rectangle {
     in property <string> text;
     in property <bool> current;
+    // How many of its letters have been sung.
+    in property <float> sung;
+    // How far it is from the line that is sung.
+    in property <int> distance;
+    // Lines far away fade.
+    in property <bool> fades;
+    // Lines below follow a little later when all of them move up.
+    in property <length> late;
     in property <bool> enabled;
     // The view shall bring this line to its middle.
     in property <bool> aimed;
@@ -26,20 +35,32 @@ component TimedLine inherits Rectangle {
     background: touch.has-hover && root.enabled ? Theme.hover : transparent;
     changed aimed => { if (root.aimed) { root.show-at(root.y + root.height / 2); } }
 
-    HorizontalLayout {
-        padding: 8px;
-        padding-left: 14px;
-        padding-right: 24px;
-        Text {
-            text: root.text != "" ? root.text : "\u{266a}";
-            accessible-role: none;
-            font-family: "Segoe UI Variable Display";
-            font-size: 26px;
-            font-weight: 600;
-            color: root.current ? Theme.text : Theme.dim;
-            animate color { duration: 450ms; easing: ease-out; }
-            wrap: word-wrap;
-        }
+    height: words.preferred-height + 16px;
+    words := Text {
+        x: 14px;
+        y: 8px + root.late;
+        width: root.width - 38px;
+        text: root.text != "" ? root.text : "\u{2022} \u{2022} \u{2022}";
+        accessible-role: none;
+        font-family: "Segoe UI Variable Display";
+        font-size: 26px;
+        font-weight: 700;
+        property <float> strength: root.fades ? clamp(1.16 - root.distance * 0.16, 0.36, 1) : 1;
+        // Still bright when the light moves on to the next line.
+        color: root.current ? Theme.text : Theme.dim.transparentize(1 - self.strength);
+        animate color { duration: 600ms; easing: ease-out; }
+        opacity: root.current ? 0 : 1;
+        wrap: word-wrap;
+    }
+    if root.current: StyledText {
+        x: words.x;
+        y: words.y;
+        width: words.width;
+        height: words.preferred-height;
+        default-font-family: words.font-family;
+        default-font-size: words.font-size;
+        default-color: Theme.text;
+        text: Painter.sing(root.text, root.sung, Theme.text, Theme.dim, Theme.accent);
     }
     touch := TouchArea {
         enabled: root.enabled;
@@ -55,6 +76,7 @@ export component LyricsView inherits Rectangle {
     in property <int> number;
     in property <bool> synced;
     in property <int> current;
+    in property <float> sung;
     // Stands here while there are no lines.
     in property <string> note;
     in property <bool> failed;
@@ -75,6 +97,20 @@ export component LyricsView inherits Rectangle {
     // False while the user looks around.
     property <bool> following: true;
     property <length> middle;
+    // Goes from 0 to 1 while the lines move up.
+    property <float> wave: 1;
+    property <bool> waving;
+    animate wave { duration: 1000ms; easing: linear; enabled: root.waving; }
+    // Far apart at first, and together again at the end.
+    property <length> spread: root.wave * (1 - root.wave) * (1 - root.wave) * 6.75 * 7px;
+    changed current => {
+        if (root.following && root.arrived == root.number) {
+            root.waving = false;
+            root.wave = 0;
+            root.waving = true;
+            root.wave = 1;
+        }
+    }
 
     function follow() {
         if (root.following) {
@@ -138,6 +174,10 @@ export component LyricsView inherits Rectangle {
             for line[i] in root.synced ? root.lines : []: TimedLine {
                 text: line.text;
                 current: i == root.current;
+                sung: self.current ? root.sung : 0;
+                distance: abs(i - max(root.current, 0));
+                fades: root.following;
+                late: root.spread * clamp(i - root.current, 0, 7);
                 aimed: self.current && root.settled == root.number;
                 enabled: root.ready;
                 show-at(y) => { root.middle = y; root.follow(); }

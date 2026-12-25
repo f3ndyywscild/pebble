@@ -16,6 +16,8 @@ export global Theme {
     in-out property <color> accent: #ab93ee;
     in-out property <color> accent-text: #d2c5fb;
     in-out property <color> accent-glass: #8a68e0;
+    // The play button is not see-through, so this is the same in both themes.
+    in-out property <color> orb: #8a68e0;
     // How strong the color of the glass is, and the light on its rim. The tests
     // in src/glass.rs use the same numbers.
     out property <float> glass: 0.56;
@@ -57,8 +59,7 @@ export component IconButton inherits Rectangle {
     in property <string> label;
     in property <bool> active;
     in property <bool> enabled: true;
-    in property <bool> primary;
-    in property <length> size: root.primary ? 40px : 34px;
+    in property <length> size: 34px;
     callback clicked();
 
     accessible-role: button;
@@ -75,15 +76,9 @@ export component IconButton inherits Rectangle {
     animate lit { duration: Theme.quick; }
 
     // Gives way a little when it is pressed.
-    property <length> face: root.size - (touch.pressed ? 4px : root.primary && !touch.has-hover ? 2px : 0px);
-    animate face { duration: Theme.quick; easing: ease-out; }
-    if root.primary: Glass {
-        width: root.face;
-        height: root.face;
-        border-radius: root.face / 2;
-        lit: root.lit;
-    }
-    if !root.primary: Rectangle {
+    property <length> face: root.size - (touch.pressed ? 6px : 0px);
+    animate face { duration: touch.pressed ? 60ms : 320ms; easing: touch.pressed ? ease-out : cubic-bezier(0.3, 2.2, 0.5, 1); }
+    Rectangle {
         width: root.face;
         height: root.face;
         border-radius: root.face / 2;
@@ -92,19 +87,21 @@ export component IconButton inherits Rectangle {
     Text {
         text: root.icon;
         font-family: Theme.icons;
-        font-size: root.primary ? 17px : 15px;
-        color: root.primary ? Theme.text : root.active ? Theme.accent-text : Theme.text.mix(Theme.muted, root.lit);
+        font-size: 15px;
+        color: root.active ? Theme.accent-text : Theme.text.mix(Theme.muted, root.lit);
         horizontal-alignment: center;
         vertical-alignment: center;
         width: 100%;
         height: 100%;
     }
     // Shows that a setting is on without relying on color alone.
-    if root.active: Rectangle {
-        y: parent.height - 5px;
-        width: 4px;
-        height: 4px;
-        border-radius: 2px;
+    property <length> dot: root.active ? 4px : 0px;
+    animate dot { duration: 280ms; easing: root.active ? cubic-bezier(0.3, 2.6, 0.5, 1) : ease-out; }
+    if root.dot > 0: Rectangle {
+        y: parent.height - 3px - self.height / 2;
+        width: root.dot;
+        height: root.dot;
+        border-radius: root.dot / 2;
         background: Theme.accent-text;
     }
 
@@ -267,7 +264,20 @@ export component Bar inherits Rectangle {
     callback released(float);
 
     property <float> pointer: clamp(touch.mouse-x / root.width, 0, 1);
-    property <float> shown: touch.pressed ? root.pointer : clamp(root.value, 0, 1);
+    property <float> shown: touch.pressed ? root.pointer : root.glided;
+    // Glides when the value jumps, and does not when it only goes on.
+    property <float> target: clamp(root.value, 0, 1);
+    property <float> glided;
+    property <bool> jumps;
+    animate glided { duration: 280ms; easing: cubic-bezier(0.2, 0, 0, 1); enabled: root.jumps; }
+    init => { root.glided = root.target; }
+    changed target => {
+        root.jumps = !touch.pressed && !root.dropped && abs(root.target - root.glided) > 0.015;
+        root.glided = root.target;
+        root.dropped = false;
+    }
+    // The user let go of it here, so it is there already.
+    property <bool> dropped;
     property <bool> busy: (touch.has-hover || touch.pressed) && root.enabled;
 
     accessible-role: slider;
@@ -319,6 +329,7 @@ export component Bar inherits Rectangle {
         mouse-cursor: MouseCursor.pointer;
         pointer-event(event) => {
             if (event.kind == PointerEventKind.up && event.button == PointerEventButton.left) {
+                root.dropped = true;
                 root.released(root.pointer);
             }
         }
@@ -327,15 +338,17 @@ export component Bar inherits Rectangle {
 
 // Small bars that move while a song plays.
 component Beat inherits Rectangle {
+    // The song is on its way: small dots that light up one after another.
+    in property <bool> waiting;
     // Three that never move together. They step instead of gliding, which costs
     // next to nothing.
     for speed[i] in [0.61, 0.43, 0.79]: Rectangle {
         x: (root.width - 17px) / 2 + i * 7px;
         y: (root.height + 18px) / 2 - self.height;
         width: 3px;
-        height: Theme.playing ? 5px + 13px * abs(sin(1rad * (Theme.beat * speed + i * 1.3))) : 4px;
+        height: Theme.playing && !root.waiting ? 5px + 13px * abs(sin(1rad * (Theme.beat * speed + i * 1.3))) : 4px;
         border-radius: 1.5px;
-        background: white;
+        background: root.waiting && mod(Theme.beat, 3) != i ? #ffffff60 : white;
     }
 }
 
@@ -343,6 +356,7 @@ component Beat inherits Rectangle {
 export component Cover inherits Rectangle {
     // Shows that this is what plays, instead of a badge.
     in property <bool> beats;
+    in property <bool> waiting;
     in property <image> source;
     in property <bool> loaded;
     in property <string> icon: "\u{ec4f}";
@@ -370,7 +384,7 @@ export component Cover inherits Rectangle {
     }
     if root.beats: Rectangle {
         background: #00000090;
-        Beat { }
+        Beat { waiting: root.waiting; }
     }
     if root.badge != "": Rectangle {
         background: #000000a0;
@@ -450,6 +464,8 @@ export component Row inherits Rectangle {
     in property <bool> has-cover;
     // The song that plays, or the page that is open.
     in property <bool> active;
+    // It was chosen, but is not heard yet.
+    in property <bool> waiting;
     // Clicking plays the row, so show a play sign when pointing at it.
     in property <bool> plays;
     callback chosen();
@@ -482,8 +498,9 @@ export component Row inherits Rectangle {
                 source: root.cover;
                 loaded: root.has-cover;
                 icon: root.icon;
-                badge: root.plays && touch.has-hover ? "\u{f5b0}" : "";
-                beats: root.plays && root.active && !touch.has-hover;
+                badge: root.plays && touch.has-hover && !root.waiting ? "\u{f5b0}" : "";
+                beats: root.plays && root.active && (root.waiting || !touch.has-hover);
+                waiting: root.waiting;
             }
             VerticalLayout {
                 alignment: center;

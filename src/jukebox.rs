@@ -353,7 +353,8 @@ impl<D: Source> Source for Song<D> {
     }
 }
 
-fn open_device(choice: &Choice) -> Option<(MixerDeviceSink, Arc<AtomicBool>)> {
+/// Opens the output the user chose. The flag tells when it is gone.
+pub fn open_device(choice: &Choice) -> Option<(MixerDeviceSink, Arc<AtomicBool>)> {
     let lost = Arc::new(AtomicBool::new(false));
     let flag = lost.clone();
     let builder = match choice.device() {

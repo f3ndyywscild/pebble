@@ -12,6 +12,8 @@ use std::sync::{mpsc, Mutex};
 use std::time::{Duration, Instant};
 
 const API: &str = "https://api.spotify.com/v1/";
+/// Spotify keeps an unused connection open for longer than this.
+const KEEP_CONNECTION: Duration = Duration::from_secs(5 * 60);
 const TIMEOUT: Duration = Duration::from_secs(20);
 /// Seconds that Pebble waits by itself when Spotify asks for it.
 const LONGEST_WAIT: u64 = 15;
@@ -245,6 +247,8 @@ impl Api {
                 // A redirect must not carry the token to another server.
                 .max_redirects(0)
                 .max_redirects_will_error(false)
+                // Songs start sooner over a connection that is still open.
+                .max_idle_age(KEEP_CONNECTION)
                 .build()
                 .into(),
             client_file,
