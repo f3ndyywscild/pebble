@@ -6,6 +6,7 @@ mod covers;
 mod engine;
 mod files;
 mod glass;
+mod hopes;
 mod instance;
 mod jukebox;
 mod lyrics;
@@ -17,6 +18,7 @@ mod store;
 use api::{Api, ApiError, Artist, Header, Item, Playlist, Start, Track};
 use covers::{Cache, Cover, Loader};
 use engine::{Engine, Notice, DEVICE_NAME};
+use hopes::{Hope, Hopes};
 use image::DynamicImage;
 use jukebox::Order;
 use lyrics::{Found, Lyrics, Problem};
@@ -68,8 +70,6 @@ const LYRICS_DELAY: Duration = Duration::from_millis(250);
 /// Lines start to light up a little early, so that they are bright when they are
 /// sung. It also makes up for players that jump to a line not quite exactly.
 const LYRICS_LEAD: u64 = 250;
-/// How long a clicked line stays lit until the player has jumped there.
-const JUMP_LIMIT: Duration = Duration::from_millis(1500);
 
 fn main() -> Result<(), slint::PlatformError> {
     // Not in AppData: programs started by packaged apps see a private copy of it.
@@ -165,6 +165,7 @@ fn main() -> Result<(), slint::PlatformError> {
         remote,
         remote_state: Arc::default(),
         controls: Arc::default(),
+        hopes: Arc::default(),
         current_covers,
         shown_cover: Arc::default(),
         large_covers,
@@ -277,6 +278,8 @@ struct App {
     remote_state: Arc<Mutex<State>>,
     /// Held while a player is told something, so that two never play at once.
     controls: Arc<Mutex<Controls>>,
+    /// What the window shows before the player confirms it.
+    hopes: Arc<Mutex<Hopes<Controls>>>,
     current_covers: Sender<String>,
     shown_cover: Arc<Mutex<String>>,
     large_covers: Sender<String>,
@@ -505,7 +508,8 @@ impl App {
         });
     }
 
-    /// The state of whichever player the controls belong to.
+    /// The state of whichever player the controls belong to, as the user should
+    /// see it. What a player really does is in its own state.
     fn current(&self) -> State {
         let controls = self.controls.lock().unwrap();
         let state = match *controls {
@@ -514,7 +518,21 @@ impl App {
             Controls::Remote(_) => &self.remote_state,
         };
         let state = state.lock().unwrap().clone();
-        state
+        self.hopes.lock().unwrap().show(state, controls.clone(), now_ms())
+    }
+
+    /// Shows what the user asked for before the player confirms it. Gives the
+    /// number of the turn, see `Hopes::is_current`.
+    fn hope(&self, hope: Hope) -> u64 {
+        let shown = self.current();
+        let turn = self.hopes.lock().unwrap().add(hope, &shown, now_ms());
+        self.refresh();
+        turn
+    }
+
+    fn give_up(&self) {
+        self.hopes.lock().unwrap().clear();
+        self.refresh();
     }
 
     /// Shows the current state in the window and the tray.
@@ -524,6 +542,16 @@ impl App {
             let state = app.current();
             show(&w, &state);
             app.follow_song(&w, &state);
+            {
+                let hopes = app.hopes.lock().unwrap();
+                w.set_waiting(hopes.is_waiting(now_ms()));
+                w.set_starting(hopes.starting().into());
+                if let Some(wait) = hopes.next_change(now_ms()) {
+                    let app = app.clone();
+                    let again = move || app.refresh();
+                    NEXT_CHANGE.with(|t| t.start(slint::TimerMode::SingleShot, Duration::from_millis(wait), again));
+                }
+            }
             w.set_elsewhere(match app.controls() {
                 Controls::Remote(device) => device.name.into(),
                 _ => SharedString::new(),
@@ -573,8 +601,14 @@ impl App {
         }
     }
 
-    /// Tells the player the controls belong to.
+    /// Does what the user asked for, and shows it at once.
     fn command(&self, command: Command) {
+        self.hope(Hope::Do(command));
+        self.tell(command);
+    }
+
+    /// Tells the player the controls belong to.
+    fn tell(&self, command: Command) {
         let controls = self.controls.lock().unwrap();
         match *controls {
             Controls::Here => _ = self.commands.send(command),
@@ -603,6 +637,7 @@ impl App {
                 if matches!(e, ApiError::SignedOut) {
                     app.take_over();
                 }
+                app.give_up();
                 app.report(e);
             });
         });
@@ -633,10 +668,12 @@ impl App {
         }
         let volume = (self.window.unwrap().get_volume() * 100.0).round() as u8;
         let ticket = self.latest_play.fetch_add(1, SeqCst) + 1;
+        let turn = self.hope(Hope::Start(first.map(|i| tracks[i].uri.clone()).unwrap_or_default()));
         self.background(move |app| {
             if app.state.lock().unwrap().audible() {
                 let _ = app.commands.send(Command::Pause);
                 if !wait_until(SILENCE_LIMIT, || !app.state.lock().unwrap().audible()) {
+                    app.give_up();
                     return app.message("Spotify does not stop. Pause it first.".into());
                 }
             }
@@ -644,11 +681,14 @@ impl App {
                 // Even if it seems paused: someone may just have started it.
                 match app.api.control(Command::Pause, &device.id) {
                     Ok(()) | Err(ApiError::Forbidden(_) | ApiError::NotFound) => {}
-                    Err(e) => return app.report(e),
+                    Err(e) => {
+                        app.give_up();
+                        return app.report(e);
+                    }
                 }
             }
             let mut controls = app.controls.lock().unwrap();
-            if app.latest_play.load(SeqCst) != ticket || app.state.lock().unwrap().audible() {
+            if !app.is_wanted(ticket, turn) || app.state.lock().unwrap().audible() {
                 return;
             }
             app.message(String::new());
@@ -770,6 +810,7 @@ impl App {
                 } else {
                     Start::Context { uri: context.into(), position: Some(song.position as usize) }
                 },
+                song.uri.into(),
                 false,
             );
         });
@@ -787,12 +828,15 @@ impl App {
             let context = window.get_list_uri();
             if context.is_empty() {
                 // Already mixed, so Spotify's own shuffle is not needed.
-                app.play(Start::Tracks(songs.iter().take(MAX_LOOSE_SONGS).map(|s| s.uri.to_string()).collect()), false);
+                let uris: Vec<String> = songs.iter().take(MAX_LOOSE_SONGS).map(|s| s.uri.to_string()).collect();
+                let first = uris.first().cloned().unwrap_or_default();
+                app.play(Start::Tracks(uris), first, false);
             } else {
                 // Without a first song Spotify did not list them, but it still plays them.
                 let artist = window.get_list_kind() == ListKind::Artist;
                 let position = songs.first().filter(|_| !artist).map(|song| song.position as usize);
-                app.play(Start::Context { uri: context.into(), position }, shuffle);
+                let first = songs.first().filter(|_| !artist).map(|song| song.uri.to_string()).unwrap_or_default();
+                app.play(Start::Context { uri: context.into(), position }, first, shuffle);
             }
         });
     }
@@ -1156,15 +1200,23 @@ impl App {
         }
     }
 
-    fn play(&self, start: Start, shuffle: bool) {
+    /// `first` is the song it starts with, if that is known.
+    fn play(&self, start: Start, first: String, shuffle: bool) {
         let ticket = self.latest_play.fetch_add(1, SeqCst) + 1;
+        let turn = self.hope(Hope::Start(first));
         self.background(move |app| {
-            if let Err(e) = app.play_now(ticket, &start, shuffle) {
+            if let Err(e) = app.play_now(ticket, turn, &start, shuffle) {
+                app.give_up();
                 app.report(e);
             } else {
                 app.message(String::new());
             }
         });
+    }
+
+    /// Nothing else was started since, and nothing paused.
+    fn is_wanted(&self, ticket: u64, turn: u64) -> bool {
+        self.latest_play.load(SeqCst) == ticket && self.hopes.lock().unwrap().is_current(turn)
     }
 
     /// Spotify ignores songs and Play for a device that has not been woken up.
@@ -1176,18 +1228,18 @@ impl App {
         }
     }
 
-    fn play_now(&self, ticket: u64, start: &Start, shuffle: bool) -> Result<(), ApiError> {
+    fn play_now(&self, ticket: u64, turn: u64, start: &Start, shuffle: bool) -> Result<(), ApiError> {
         match self.controls() {
             Controls::Here => {}
             Controls::Files => {
-                self.command(Command::Pause);
+                self.tell(Command::Pause);
                 wait_until(SILENCE_LIMIT, || !self.file_state.lock().unwrap().playing);
             }
             Controls::Remote(device) => {
                 if shuffle {
                     self.api.control(Command::Shuffle(true), &device.id).map_err(|e| remote::gone(e, &device.name))?;
                 }
-                if self.latest_play.load(SeqCst) == ticket {
+                if self.is_wanted(ticket, turn) {
                     self.api.play(&device.id, start).map_err(|e| remote::gone(e, &device.name))?;
                     let _ = self.remote.send(remote::Order::Look);
                 }
@@ -1197,7 +1249,7 @@ impl App {
         self.wake_player();
         let find = || self.api.find_here(DEVICE_NAME)?.ok_or_else(unseen);
         let device = self.api.here().map_or_else(find, Ok)?;
-        if self.latest_play.load(SeqCst) != ticket {
+        if !self.is_wanted(ticket, turn) {
             return Ok(());
         }
         if shuffle {
@@ -1209,6 +1261,10 @@ impl App {
             other => other?,
         }
         self.take_over();
+        // Paused while Spotify was still starting the song.
+        if self.latest_play.load(SeqCst) == ticket && self.hopes.lock().unwrap().wants_silence() {
+            self.tell(Command::Pause);
+        }
         Ok(())
     }
 
@@ -1397,11 +1453,15 @@ impl App {
             if app.current().playing {
                 return app.command(Command::Pause);
             }
-            app.background(|app| {
+            let turn = app.hope(Hope::Do(Command::Play));
+            app.background(move |app| {
                 if app.controls() == Controls::Here {
                     app.wake_player();
                 }
-                app.command(Command::Play);
+                // Not if it was paused again meanwhile.
+                if app.hopes.lock().unwrap().is_current(turn) {
+                    app.tell(Command::Play);
+                }
             });
         });
         window.on_next(on(|_| Command::Next));
@@ -1439,7 +1499,6 @@ impl App {
             let window = app.window.unwrap();
             let Some(line) = window.get_lyrics().row_data(index as usize) else { return };
             app.command(Command::Seek(line.at as u64));
-            JUMP.set(Some((Instant::now(), index)));
             window.set_lyrics_line(index);
         });
 
@@ -1536,6 +1595,8 @@ fn with_system_window(window: &MainWindow, action: impl FnOnce(&winit::window::W
 }
 
 thread_local! {
+    /// Shows the state again when a hope is over.
+    static NEXT_CHANGE: slint::Timer = slint::Timer::default();
     /// The window in the theme that is just being left, and where the new one
     /// spreads from.
     static OLD_THEME: RefCell<Option<(SharedPixelBuffer<Rgba8Pixel>, [f32; 2])>> = const { RefCell::new(None) };
@@ -1866,7 +1927,7 @@ fn wait_until(limit: Duration, done: impl Fn() -> bool) -> bool {
         if Instant::now() > deadline {
             return false;
         }
-        std::thread::sleep(Duration::from_millis(50));
+        std::thread::sleep(Duration::from_millis(10));
     }
     true
 }
@@ -1918,7 +1979,6 @@ fn show(window: &MainWindow, state: &State) {
 
 /// The note stands in place of the lines while there are none.
 fn show_lyrics(window: &MainWindow, lyrics: Lyrics, note: &str) {
-    JUMP.set(None);
     window.set_lyrics_line(-1);
     window.set_lyrics_synced(lyrics.synced);
     window.set_lyrics_online(lyrics.online);
@@ -1930,11 +1990,6 @@ fn show_lyrics(window: &MainWindow, lyrics: Lyrics, note: &str) {
     window.set_lyrics_number(window.get_lyrics_number().wrapping_add(1));
 }
 
-thread_local! {
-    /// The line the user clicked, until the player gets there.
-    static JUMP: Cell<Option<(Instant, i32)>> = const { Cell::new(None) };
-}
-
 /// Lights the line that is sung now.
 fn show_line(window: &MainWindow, state: &State) {
     if !window.get_lyrics_synced() {
@@ -1942,14 +1997,7 @@ fn show_line(window: &MainWindow, state: &State) {
     }
     let position = state.position_now(now_ms()) + LYRICS_LEAD;
     let line = lyrics::current(window.get_lyrics().iter().map(|l| l.at as u64), position);
-    let line = line.map_or(-1, |l| l as i32);
-    if let Some((since, target)) = JUMP.get() {
-        if line != target && since.elapsed() < JUMP_LIMIT {
-            return;
-        }
-        JUMP.set(None);
-    }
-    window.set_lyrics_line(line);
+    window.set_lyrics_line(line.map_or(-1, |l| l as i32));
 }
 
 fn show_position(window: &MainWindow, state: &State) {
