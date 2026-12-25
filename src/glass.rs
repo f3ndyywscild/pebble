@@ -163,6 +163,12 @@ impl Backdrop {
         })
     }
 
+    /// The color a song leaves behind in the pebble jar.
+    pub fn stone(&self) -> [u8; 3] {
+        let main = if self.cover.is_empty() { NO_COVER } else { self.main_color() };
+        main.map(|c| (c * 255.0).round() as u8)
+    }
+
     fn cells(&self, look: &Look) -> Cells {
         let [top_left, top_right, bottom_left, bottom_right] = look.corners;
         let mix = |a: f32, b: f32, share: f32| a + (b - a) * share;

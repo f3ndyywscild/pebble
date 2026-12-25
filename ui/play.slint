@@ -7,6 +7,84 @@ export global Painter {
     // A line of lyrics of which so many letters have been sung: in the first
     // color after that, in the second before, and in the third in between.
     pure callback sing(string, float, color, color, color) -> styled-text;
+    // A ripple on water: its age from 0 to 1, and how many pixels wide it gets.
+    pure callback ripple(float, int) -> image;
+    // The pebble jar: changes with every pebble, how far the newest one has
+    // fallen, the color of the glass, and how many pixels wide it is.
+    pure callback jar(int, float, color, int) -> image;
+}
+
+// A place where something touches the water, see Touch in src/pond.rs.
+export struct Touch {
+    x: length,
+    y: length,
+    width: length,
+    strength: float,
+    delay: duration,
+    // The pebble goes on from here.
+    goes-on: bool,
+    to-x: length,
+    to-y: length,
+    time: duration,
+}
+
+export component Ripple {
+    in property <Touch> touch;
+    in property <float> scale;
+    property <float> age;
+    animate age { duration: 1300ms; delay: root.touch.delay; }
+    // From this touch of the water to the next.
+    property <float> way;
+    animate way { duration: root.touch.time; delay: root.touch.delay; }
+    init => { self.age = 1; self.way = 1; }
+    // Otherwise it would be in the middle.
+    x: 0px;
+    y: 0px;
+    width: 0px;
+    height: 0px;
+
+    if root.age > 0 && root.age < 1: Image {
+        width: root.touch.width;
+        height: root.touch.width * 0.42;
+        x: root.touch.x - self.width / 2;
+        y: root.touch.y - self.height / 2;
+        opacity: root.touch.strength;
+        source: Painter.ripple(root.age, round(self.width / 1px * root.scale));
+    }
+    if root.touch.goes-on && root.way > 0 && root.way < 1: Rectangle {
+        property <length> side: root.touch.width * 0.062;
+        width: self.side;
+        height: self.side * 0.6;
+        border-radius: self.height / 2;
+        background: @linear-gradient(180deg, #ece6f5 0%, #a79db8 100%);
+        x: root.touch.x + (root.touch.to-x - root.touch.x) * root.way - self.width / 2;
+        y: root.touch.y + (root.touch.to-y - root.touch.y) * root.way - self.height / 2 - root.touch.width * 0.9 * (root.touch.time / 1s) * 4 * root.way * (1 - root.way);
+    }
+}
+
+export component PebbleJar inherits Rectangle {
+    // Changes with every pebble.
+    in property <int> number;
+    in property <float> scale;
+    in property <length> side: 270px;
+    property <bool> falling;
+    property <float> fallen;
+    animate fallen { duration: 620ms; enabled: root.falling; }
+    function fall() {
+        root.falling = false;
+        root.fallen = 0;
+        root.falling = true;
+        root.fallen = 1;
+    }
+    init => { self.fall(); }
+    changed number => { self.fall(); }
+    accessible-role: image;
+    accessible-label: "Your pebble jar";
+    Image {
+        width: root.side;
+        height: root.side * 1.12;
+        source: Painter.jar(root.number, root.fallen, Theme.text, round(root.side / 1px * root.scale));
+    }
 }
 
 // Only its sign, which melts from playing to paused.

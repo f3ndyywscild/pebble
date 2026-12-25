@@ -3,6 +3,7 @@
 
 use crate::jukebox::open_device;
 use crate::outputs::Choice;
+use crate::pond::TOUCHES;
 use rodio::buffer::SamplesBuffer;
 use rodio::MixerDeviceSink;
 use std::num::NonZero;
@@ -46,9 +47,15 @@ fn touches(sound: Sound) -> &'static [(f32, f32, f32)] {
     match sound {
         Sound::Play => &[(0.0, 1180.0, 1.0)],
         Sound::Pause => &[(0.0, 880.0, 1.0)],
-        // The times match the pebble in src/pond.rs.
         Sound::Skip => {
-            &[(0.0, 940.0, 0.9), (0.17, 1080.0, 0.62), (0.30, 1210.0, 0.42), (0.40, 1330.0, 0.27), (0.47, 1420.0, 0.16)]
+            const SKIPS: [(f32, f32, f32); 5] = [
+                (TOUCHES[0], 940.0, 0.9),
+                (TOUCHES[1], 1080.0, 0.62),
+                (TOUCHES[2], 1210.0, 0.42),
+                (TOUCHES[3], 1330.0, 0.27),
+                (TOUCHES[4], 1420.0, 0.16),
+            ];
+            &SKIPS
         }
         Sound::Back => &[(0.0, 1080.0, 0.8), (0.09, 860.0, 0.7)],
         Sound::On => &[(0.0, 1480.0, 0.55)],

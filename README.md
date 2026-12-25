@@ -13,7 +13,16 @@ lyrics on Windows, to lrclib.net.
 
 - Liked songs, playlists and search
 - On Windows also pages for albums and artists: click an album or an artist beside
-  any song. The + adds a song to your liked songs or to one of your playlists
+  any song. The + adds a song to the queue, to your liked songs or to a playlist,
+  also a new one, and takes it out of your own playlists
+- On Windows also a queue of what plays next, a heart for the current song, your
+  saved albums, and a sleep timer (at the top of the queue and in the tray)
+- On Windows the media keys of keyboards and headphones work, and the song shows up
+  in the media controls of Windows
+- On Windows the background is water: clicks and new songs send out ripples, and
+  **Next** skips a pebble over it. Every song you hear to its end drops a pebble in
+  the color of its cover into your **pebble jar**
+- On Windows quiet sounds for the buttons, which the tray menu can switch off
 - On Windows a choice of where to play (the button beside the volume): speakers,
   headphones, or Spotify on another device, which Pebble then controls
 - On Windows also your own music files, in a section of their own (see below)
@@ -122,8 +131,9 @@ What it keeps, only on your device:
 |---|---|---|
 | Your sign-in (a refresh token) | Windows Credential Manager, entry "Pebble" | encrypted with a key from the Android Keystore |
 | Client ID and theme | `.pebble` in your user folder | the app's private storage |
-| Where your music files are, chosen sound output | `.pebble` in your user folder | – |
+| Where your music files are, chosen sound output, button sounds on or off | `.pebble` in your user folder | – |
 | Your lists from Spotify and the ID of the account they belong to, so that only changes need loading | `.pebble` in your user folder | the app's private storage |
+| The pebble jar: only the colors, no songs or times | `.pebble` in your user folder | – |
 | Which requests Spotify has limited, and until when | `.pebble` in your user folder | the app's private storage |
 | Soloist, its key, its own sign-in and downloaded songs | `.pebble\soloist` in your user folder | – |
 
@@ -135,7 +145,7 @@ Windows when you play them.
 Your password never passes through Pebble: you sign in on Spotify's page in your
 browser. Pebble asks Spotify for permission to read your playlists and liked
 songs and to see and control what plays. On Windows it also asks to change them,
-and only does so when you add or remove a song. The phone app also asks for your email
+and only does so when you add or remove a song or an album, or make a playlist. The phone app also asks for your email
 address and subscription type, because Spotify's Web Playback SDK demands it.
 Spotify also sends them when Pebble asks which account is signed in, but Pebble
 only takes the account's ID from that answer.
@@ -153,7 +163,7 @@ looked up. Pebble keeps the lyrics only until it ends.
 ### Signing out and deleting everything
 
 - **Windows**: right-click the tray icon and choose **Sign out...**. This deletes
-  the sign-in, the saved lists and the whole `soloist` folder. To remove the rest, quit Pebble and
+  the sign-in, the saved lists, the pebble jar and the whole `soloist` folder. To remove the rest, quit Pebble and
   delete `.pebble` in your user folder.
 - **Android**: tap the bar at the bottom, then the device name at the bottom of the
   player, then **Sign out** twice. This deletes the sign-in and the saved lists.

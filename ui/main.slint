@@ -3,7 +3,7 @@ import { Bar, Cover, Field, IconButton, Link as TextLink, Option, People, Person
 import { LyricLine, LyricsView } from "lyrics.slint";
 import { FlyingCover, NowPlaying } from "now.slint";
 import { TitleBar } from "frame.slint";
-import { Painter, PlayButton } from "play.slint";
+import { Painter, PebbleJar, PlayButton, Ripple, Touch } from "play.slint";
 export { Painter, Theme }
 
 // A place in the window; the radius is for its corners.
@@ -55,7 +55,7 @@ export struct PlaylistEntry {
 }
 
 export enum Page { sign-in, key, pair, player, sign-out }
-export enum ListKind { liked, playlist, search, files, album, artist, albums, queue }
+export enum ListKind { liked, playlist, search, files, album, artist, albums, queue, jar }
 export enum Link { dashboard, soloist-key, current-song }
 
 component Heading inherits Text {
@@ -167,7 +167,7 @@ component Setup inherits Rectangle {
                 if root.page == Page.sign-out: VerticalLayout {
                     spacing: 12px;
                     Heading { text: "Sign out?"; }
-                    Body { text: "Pebble deletes your sign-in, your Soloist key, the saved lists and all downloaded songs from this computer. To come back you need a Soloist key again."; }
+                    Body { text: "Pebble deletes your sign-in, your Soloist key, the saved lists, the pebble jar and all downloaded songs from this computer. To come back you need a Soloist key again."; }
                     HorizontalLayout {
                         spacing: 8px;
                         alignment: start;
@@ -351,8 +351,9 @@ component PlayerBar inherits Rectangle {
             }
             if root.track-uri != "": VerticalLayout {
                 alignment: center;
-                if root.heart-known: IconButton {
+                if !root.is-file: IconButton {
                     size: 32px;
+                    enabled: root.heart-known;
                     icon: root.liked ? "\u{eb52}" : "\u{eb51}";
                     label: root.liked ? "Remove from Liked songs" : "Add to Liked songs";
                     tinted: root.liked;
@@ -723,6 +724,12 @@ export component MainWindow inherits Window {
     // When the music stops by itself; empty if it does not.
     in property <string> sleep;
     callback cycle-sleep();
+    // What touches the water in the background right now.
+    in property <[Touch]> touches;
+    // Changes with every pebble in the jar.
+    in property <int> jar-number;
+    in property <bool> jar-empty: true;
+    callback open-jar();
 
     callback sign-in(string);
     callback install(string);
@@ -840,7 +847,8 @@ export component MainWindow inherits Window {
         triggered => { root.tick(); }
     }
     Timer {
-        interval: 33ms;
+        // More often costs power, and the soft edge of the light hides the steps.
+        interval: 50ms;
         running: root.playing && root.shown && root.lyrics-shown && root.lyrics-synced;
         triggered => { root.lyrics-tick(); }
     }
@@ -870,6 +878,9 @@ export component MainWindow inherits Window {
         second: root.second-backdrop.picture;
         amount: root.blend;
     }
+
+    // The water under everything else.
+    for touch in root.touches: Ripple { touch: touch; scale: root.scale; }
 
     shelves-menu := PopupWindow {
         close-policy: close-on-click-outside;
@@ -1020,6 +1031,13 @@ export component MainWindow inherits Window {
                         active: root.list-kind == ListKind.files;
                         chosen => { search-box.text = ""; root.open-files(); }
                     }
+                    Row {
+                        height: 48px;
+                        icon: "\u{ea3b}";
+                        title: "Pebble jar";
+                        active: root.list-kind == ListKind.jar;
+                        chosen => { search-box.text = ""; root.open-jar(); }
+                    }
                     playlists-view := ListView {
                         vertical-stretch: 1;
                         property <int> first: floor(-self.content-y / 48px);
@@ -1050,7 +1068,7 @@ export component MainWindow inherits Window {
                     spacing: 14px;
                     opacity: root.swapped * (1 - root.opened);
                     header := HorizontalLayout {
-                        property <bool> small: root.lyrics-open || root.list-kind == ListKind.search || root.list-kind == ListKind.queue || root.list-kind == ListKind.albums;
+                        property <bool> small: root.lyrics-open || root.list-kind == ListKind.search || root.list-kind == ListKind.queue || root.list-kind == ListKind.albums || root.list-kind == ListKind.jar;
                         height: self.small ? 44px : 104px;
                         padding-left: 6px;
                         spacing: 18px;
@@ -1096,6 +1114,7 @@ export component MainWindow inherits Window {
                                         : root.loading ? "Loading..."
                                         : root.unlisted || (root.list-kind == ListKind.files && !root.has-folder) ? ""
                                         : root.list-kind == ListKind.artist ? "Artist"
+                                        : root.list-kind == ListKind.jar ? "Only on this computer"
                                         : root.list-kind == ListKind.albums ? (root.songs.length == 1 ? "1 album" : root.songs.length + " albums")
                                         : root.list-kind == ListKind.album ? " \u{b7} " + (root.list-year != "" ? root.list-year + " \u{b7} " : "") + parent.count
                                         : root.more-found ? parent.count + ". Press Enter for more" : parent.count;
@@ -1141,7 +1160,22 @@ export component MainWindow inherits Window {
                             opacity: parent.here;
                             // Hidden, not gone: the list stays where it was scrolled to.
                             visible: !root.lyrics-open;
-                            if root.songs.length == 0 && !root.loading && root.message == "": Body {
+                            if root.list-kind == ListKind.jar: VerticalLayout {
+                                alignment: center;
+                                spacing: 14px;
+                                PebbleJar {
+                                    height: self.side * 1.12;
+                                    // There is less room in a small window.
+                                    side: min(270px, (root.height - 280px) / 1.12);
+                                    number: root.jar-number;
+                                    scale: root.scale;
+                                }
+                                Body {
+                                    horizontal-alignment: center;
+                                    text: root.jar-empty ? "Listen to a song to its end and a pebble drops in here." : "A pebble for every song you heard to its end, in the color of its cover.";
+                                }
+                            }
+                            if root.songs.length == 0 && !root.loading && root.message == "" && root.list-kind != ListKind.jar: Body {
                                 vertical-stretch: 1;
                                 horizontal-alignment: center;
                                 vertical-alignment: center;
