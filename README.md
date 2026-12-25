@@ -6,6 +6,7 @@ lyrics on Windows, to lrclib.net.
 
 ![Pebble on Windows](docs/windows.png)
 ![The large view of a song](docs/windows-song.png)
+![The queue](docs/windows-queue.png)
 
 ![Pebble on a phone](docs/phone.png)
 
